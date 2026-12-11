@@ -47,17 +47,22 @@ def _connection():
     )
 
 
+_BOOLEAN_WORD = re.compile(r"\b(TRUE|FALSE)\b", re.IGNORECASE)
+_BOOLEAN_RETRY_CUE = "\nRespond with strictly one word: TRUE or FALSE."
+
+
 class OmlxClient:
     """Issue ordered batches of single-prompt completions over pooled connections."""
 
     accepts_text = False
 
-    def __init__(self, http, tokenizer, model, stop, max_workers):
+    def __init__(self, http, tokenizer, model, stop, max_workers, turn_suffix=""):
         self.http = http
         self.tokenizer = tokenizer
         self.tokenizer_lock = Lock()
         self.model = model
         self.stop = stop
+        self.turn_suffix = turn_suffix
         self.pool = ThreadPoolExecutor(max_workers=max_workers)
 
     def decode_params(self, max_tokens, stop=None):
@@ -82,14 +87,20 @@ class OmlxClient:
                 return [token]
         raise ValueError(f"oMLX returned an invalid boolean token: {text!r}")
 
-    def _complete(self, prompt, params):
-        ids = prompt["prompt_token_ids"]
-        with self.tokenizer_lock:
-            text = self.tokenizer.decode(ids).decode()
-        body = dict(params, model=self.model, prompt=text)
-        allowed = body.pop("allowed_token_ids", None)
-        if allowed is not None:
-            body["logit_bias"] = {str(token): 100.0 for token in allowed}
+    def _boolean_from_retry(self, text, tokens, allowed):
+        try:
+            return self._boolean_token(text, tokens, allowed)
+        except ValueError:
+            pass
+        found = {match.upper() for match in _BOOLEAN_WORD.findall(text)}
+        if len(found) == 1:
+            word = next(iter(found))
+            spelling = self.tokenizer.encode(word)
+            if len(spelling) and int(spelling[0]) in allowed:
+                return [int(spelling[0])]
+        raise ValueError(f"oMLX returned an invalid boolean token: {text!r}")
+
+    def _post_completion(self, body):
         response = self.http.post("/v1/completions", json=body)
         response.raise_for_status()
         data = response.json()
@@ -99,17 +110,57 @@ class OmlxClient:
         text = choices[0]["text"]
         if any(tag in text for tag in ("<think>", "</think>", "<|content_thinking|>")):
             raise ValueError("oMLX returned reasoning markup in the completion")
-        with self.tokenizer_lock:
-            tokens = self.tokenizer.encode(text).tolist()
-            if allowed is not None:
-                tokens = self._boolean_token(text, tokens, allowed)
         usage = data.get("usage") or {}
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        return text, usage, cached
+
+    def _retry_boolean_prompt(self, prompt_text):
+        if not self.turn_suffix or not prompt_text.endswith(self.turn_suffix):
+            return None
+        prefix = prompt_text[: -len(self.turn_suffix)]
+        return prefix + _BOOLEAN_RETRY_CUE + self.turn_suffix
+
+    def _complete(self, prompt, params):
+        ids = prompt["prompt_token_ids"]
+        with self.tokenizer_lock:
+            prompt_text = self.tokenizer.decode(ids).decode()
+        body = dict(params, model=self.model, prompt=prompt_text)
+        allowed = body.pop("allowed_token_ids", None)
+        if allowed is not None:
+            body["logit_bias"] = {str(token): 100.0 for token in allowed}
+        text, usage, cached = self._post_completion(body)
+        prompt_tokens = usage.get("prompt_tokens", len(ids))
+        generated_tokens = usage.get("completion_tokens")
+        with self.tokenizer_lock:
+            tokens = self.tokenizer.encode(text).tolist()
+            retry_prompt = None
+            if allowed is not None:
+                try:
+                    tokens = self._boolean_token(text, tokens, allowed)
+                except ValueError:
+                    retry_prompt = self._retry_boolean_prompt(prompt_text)
+                    if retry_prompt is None:
+                        raise
+        if retry_prompt is not None:
+            retry_body = dict(body, prompt=retry_prompt, max_tokens=8)
+            retry_text, retry_usage, retry_cached = self._post_completion(retry_body)
+            with self.tokenizer_lock:
+                retry_tokens = self.tokenizer.encode(retry_text).tolist()
+                tokens = self._boolean_from_retry(retry_text, retry_tokens, allowed)
+            text = retry_text
+            cached += retry_cached
+            prompt_tokens += retry_usage.get("prompt_tokens", len(ids))
+            if generated_tokens is not None:
+                generated_tokens += retry_usage.get(
+                    "completion_tokens", len(retry_tokens)
+                )
         return SimpleNamespace(
             prompt_token_ids=ids,
             num_cached_tokens=cached,
-            num_prompt_tokens=usage.get("prompt_tokens", len(ids)),
-            num_generated_tokens=usage.get("completion_tokens", len(tokens)),
+            num_prompt_tokens=prompt_tokens,
+            num_generated_tokens=(
+                len(tokens) if generated_tokens is None else generated_tokens
+            ),
             outputs=[SimpleNamespace(text=text, token_ids=tokens)],
         )
 
@@ -167,6 +218,7 @@ class OmlxEngine:
             os.environ.get("QUAIL_OMLX_MODEL") or spec.name,
             stop,
             workers,
+            turn_suffix=spec.turn_suffix,
         )
         resources.callback(client.close)
         client.http.get("/v1/models").raise_for_status()

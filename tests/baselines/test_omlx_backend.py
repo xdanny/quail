@@ -235,6 +235,55 @@ def test_parallel_requests_keep_input_order_and_each_limit():
     assert [out.outputs[0].text for out in outputs] == ["3", "5"]
 
 
+def test_boolean_retry_recovers_unconstrained_prose_and_rejects_ambiguous():
+    answers = iter(["The", "FALSE.", "The", "TRUE or FALSE"])
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"text": next(answers)}],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 2,
+                    "prompt_tokens_details": {"cached_tokens": 18},
+                },
+            },
+        )
+
+    tokenizer = Tokenizer(TOKENIZER)
+    true_id = int(tokenizer.encode("TRUE")[0])
+    false_id = int(tokenizer.encode("FALSE")[0])
+    suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
+    with ExitStack() as stack:
+        client = omlx.OmlxClient(
+            httpx.Client(
+                base_url="http://test", transport=httpx.MockTransport(respond)
+            ),
+            tokenizer,
+            MODEL,
+            ["<|im_end|>"],
+            1,
+            turn_suffix=suffix,
+        )
+        stack.callback(client.close)
+        prompt = {
+            "prompt_token_ids": tokenizer.encode("Question?" + suffix).tolist()
+        }
+        params = dict(
+            client.decode_params(1), allowed_token_ids=(true_id, false_id)
+        )
+        out = client.generate([prompt], params)[0]
+        assert out.outputs[0].token_ids == [false_id]
+        assert out.num_cached_tokens == 36
+        assert "strictly one word" in sent[-1]["prompt"]
+        assert sent[-1]["max_tokens"] == 8
+        with pytest.raises(ValueError, match="invalid boolean"):
+            client.generate([prompt], params)
+
+
 def test_local_settings_and_environment_select_the_server(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("QUAIL_OMLX_BASE_URL", raising=False)
