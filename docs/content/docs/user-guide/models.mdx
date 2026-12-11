@@ -2,9 +2,33 @@
 title: Models and GPUs
 ---
 
-Choose a model for the AI functions in your query, then choose a GPU able to
-run the model. Start with Qwen3 4B on an H100 unless your query needs a
+On Apple Silicon, choose a local checkpoint and a Python request backend. On
+NVIDIA GPUs, start with Qwen3 4B on an H100 unless your query needs a
 specialized model.
+
+## Apple Silicon (MLX)
+
+| Local model | `model` value | Verification |
+| --- | --- | --- |
+| Qwen4-35B-A3B oQ6e | `qwen4-35b-oq6e-mtp` | End-to-end SQL on an M5 Pro with 64 GB, using the Inco AI DFlash2 draft. |
+| Inkling 2 Mini | `inkling-2-mini-native` | SQL planning only. For Splash, select `int8` or `bf16` KV. |
+
+Use `backend="splash"` to run locally or `backend="omlx"` to share an HTTP server.
+Both accept the bundled `apple-m5-pro-64gb` planning profile. Qwen4 used about
+40 GB on the benchmark Mac. Fit `QUAIL_SPLASH_MAX_MEMORY` to your Mac and unload
+Qwen4 from oMLX before using Splash on a 64 GB machine. Both backends support
+boolean filters and joins, classification, extraction, spans and mapping.
+They refuse `AI.SCORE`. [Setup, precision and examples](/docs/user-guide/apple-silicon-mlx)
+
+```python
+import quail
+
+config = quail.EngineConfig(
+    backend="splash", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
+)
+```
+
+## NVIDIA CUDA
 
 <Tabs items={['Python', 'Rust']} groupId="models-language" className="quail-code-tabs">
 <Tab value="python" id="configure-python">
@@ -32,7 +56,7 @@ let config = EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
 
 Quail downloads missing model files when a session first runs a query.
 
-## General-purpose models
+### General-purpose models
 
 Every model in the table supports `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`,
 `AI.EXTRACT`, `AI.EXTRACT_SPAN`, and `AI.MAP`.
@@ -60,7 +84,7 @@ weight as a 4-bit floating-point number, with one FP8 scale for each group of
 Qwen3.8 27B: NVFP4 MLP weights and FP8 attention weights. It needs the FP4
 tensor cores of a B200.
 
-## Models with limited functions
+### Models with limited functions
 
 | Model | `model` value | Supported AI functions |
 | --- | --- | --- |
@@ -85,7 +109,7 @@ Decision 2.0 Kai and the Qwen3 rerankers score supplied answers instead of
 writing text. Check their scores against labeled examples before choosing a
 threshold.
 
-### mammoth-1 and elephant-1
+#### mammoth-1 and elephant-1
 
 mammoth-1 and elephant-1 are Base Labs' decision models, fine-tunes of
 Qwen3.5 27B and Qwen3.5 9B. They answer a question about a document with a
@@ -107,9 +131,9 @@ joins and prompts over two tables.
 config = quail.EngineConfig(model="mammoth-1-bf16", device="h100-sxm")
 ```
 
-## GPUs
+## NVIDIA GPUs
 
-Set `device` to the value for your GPU:
+For the CUDA models above, set `device` to the value for your GPU:
 
 | GPU | `device` value | Model support |
 | --- | --- | --- |
