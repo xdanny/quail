@@ -5,3 +5,11 @@ revision = ""
 w_mem_bytes = 40_569_699_104
 # FP8 is Quail's nearest planning precision to oQ6.
 weight_precision = "fp8"
+# End the empty thinking block on a separate line before the greedy answer.
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
+turn_prefix = """<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>system
+You are an expert at text analysis. Return only the requested answer in plain text, without a heading, formatting, or explanation.<|im_end|>
+<|im_start|>user
+"""
