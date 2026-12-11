@@ -214,4 +214,4 @@ class DocumentCopyMaskProvider(TokenMaskProvider):
             if depth and end in self.index.ends:
                 start = self.index.starts[end - depth]
                 return self.index.document[start : self.index.ends[end]]
-        return decoded
+        return ""

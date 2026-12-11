@@ -595,3 +595,140 @@ def test_command_defaults_and_cached_states(tmp_path, monkeypatch):
     assert cmd_bf16[3] == "auto"
     assert cmd_bf16[cmd_bf16.index("--kv-format") + 1] == "bf16"
     assert cmd_bf16[cmd_bf16.index("--cached-states") + 1] == "exact"
+
+
+def test_spawn_drains_large_stderr_without_blocking(tmp_path):
+    record_path = tmp_path / "model.json"
+    record_path.write_text("{}")
+    with ExitStack() as stack:
+        record = stack.enter_context(record_path.open("rb"))
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.buffer.write(b'x\\n' * 600000); "
+            "sys.stderr.buffer.flush(); sys.stdout.buffer.write(b'DONE'); "
+            "sys.stdout.buffer.flush()",
+        ]
+        tail = splash.deque(maxlen=16)
+        proc = splash._spawn(cmd, record, stack, tail)
+        assert proc.stdout.read(4) == b"DONE"
+        assert proc.wait(timeout=5) == 0
+        assert tail
+
+
+def test_length_limited_classify_rejected_and_incomplete_utf8_extract_empty(
+    modules, tokenizer
+):
+    wire, native = modules
+
+    class LengthRuntime:
+        capabilities = READY
+
+        def __init__(self, seq):
+            self.seq = seq
+
+        def submit(self, request, *, on_event, on_complete):
+            class FakeCall:
+                callback_error = None
+
+                def cancel(self):
+                    pass
+
+            call = FakeCall()
+            on_event(call, wire.StartEvent(0, 0, 0, 0))
+            on_event(call, wire.TokensEvent(0, 0, self.seq))
+            done = SimpleNamespace(
+                reason=wire.FinishReason.LENGTH,
+                prompt_tokens=len(request.frame.prompt_tokens),
+                completion_tokens=len(self.seq),
+                option_logits=(),
+                deduplicated_tokens=0,
+                drafted_tokens=0,
+                accepted_draft_tokens=0,
+                draft_cycles=0,
+                prefill_micros=1,
+                decode_micros=1,
+                wall_micros=2,
+            )
+            call.result = lambda: done
+            on_complete(call)
+            return call
+
+    client = splash.SplashClient(
+        wire, native, LengthRuntime((ord("a"),)), tokenizer, 1, ExitStack()
+    )
+    with pytest.raises(ValueError, match="completing a label"):
+        client.classify(labels(tokenizer, ["a", "abc"]), [[1]])
+
+    vocab = CopyVocabulary(tokenizer, set(READY.stop_token_ids))
+    provider = DocumentCopyMaskProvider("éclair \ufffd", vocab, READY)
+    first_byte_token = next(
+        t for t, sp in tokenizer.vocab.items() if sp == "é".encode()[:1]
+    )
+    provider.commit([first_byte_token])
+    provider.finish()
+    assert provider.source_text("\ufffd") == ""
+
+
+def test_unhealthy_cached_client_triggers_reboot(monkeypatch):
+    from quail.baselines.request import LoadedRequestEngine, RequestBackend
+
+    boots = []
+
+    class HealthEngine:
+        kind = "fake"
+        runtime_package = "fake"
+        requires_cuda = False
+
+        def boot(self, model, allowed_ids, *, device, resources):
+            healthy = {"ok": True}
+            client = SimpleNamespace(is_healthy=lambda: healthy["ok"], state=healthy)
+            boots.append(client)
+            return {"client": client}, {"kind": "cold"}
+
+    backend = RequestBackend("fake", HealthEngine(), "operator-at-a-time")
+    state = {}
+    ctx = SimpleNamespace(
+        runtime_state=state,
+        request=SimpleNamespace(
+            plan={
+                "model": MODEL,
+                "device": DEVICE,
+                "settings": {"true_ids": [1], "false_ids": [2]},
+            }
+        ),
+        registry=SimpleNamespace(model=lambda m: m, device=lambda d: d),
+    )
+    e1, b1 = backend._load_engine(ctx)
+    assert isinstance(e1, LoadedRequestEngine) and b1["kind"] == "cold"
+    e2, b2 = backend._load_engine(ctx)
+    assert e2 is e1 and b2["kind"] == "warm"
+    boots[0].state["ok"] = False
+    e3, b3 = backend._load_engine(ctx)
+    assert e3 is not e1 and b3["kind"] == "cold" and len(boots) == 2
+
+
+def test_invalid_splash_options_fail_before_model_prep(monkeypatch):
+    from quail.specs import DEVICES, MODELS
+
+    called = False
+
+    def fail_prep(*args):
+        nonlocal called
+        called = True
+        raise AssertionError("model prep should not run on invalid options")
+
+    monkeypatch.setattr(splash, "_model_directory", fail_prep)
+    engine = splash.SplashEngine()
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CONTEXT", "0")
+    with pytest.raises(ValueError, match="MAX_CONTEXT"):
+        engine.boot(
+            MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
+        )
+    monkeypatch.delenv("QUAIL_SPLASH_MAX_CONTEXT")
+    monkeypatch.setenv("QUAIL_SPLASH_CACHED_STATES", "typo")
+    with pytest.raises(ValueError, match="CACHED_STATES"):
+        engine.boot(
+            MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
+        )
+    assert not called

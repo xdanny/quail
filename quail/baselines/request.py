@@ -239,7 +239,14 @@ class RequestBackend:
         """Boot the engine into the runtime state, or reuse the one there."""
         engine = context.runtime_state.get("engine")
         if engine is not None:
-            return engine, _warm_boot()
+            client = engine.settings.get("client")
+            if (
+                client is None
+                or not hasattr(client, "is_healthy")
+                or client.is_healthy()
+            ):
+                return engine, _warm_boot()
+            release_models(context.runtime_state)
         envelope = context.request.plan
         model = context.registry.model(envelope["model"])
         allowed_ids = sorted(set(

@@ -11,12 +11,13 @@ import os
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
 from queue import SimpleQueue
+from threading import Thread
 from types import SimpleNamespace
 
 from gigatoken import Tokenizer
@@ -96,17 +97,116 @@ def _hold(path, resources):
     return resolved, record
 
 
-def _reap(process):
+_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
+_ACTIVATIONS = frozenset({"auto", "bf16"})
+_CACHED_STATES = frozenset({"", "int8", "exact"})
+_MAX_CONTEXT_TOKENS = 1048576
+
+
+def _parse_int_or_auto(name, value, *, minimum=1, allow_auto=True):
+    text = str(value).strip()
+    if allow_auto and text.lower() == "auto":
+        return "auto"
+    try:
+        parsed = int(text)
+    except ValueError as exc:
+        raise ValueError(f"invalid QUAIL_SPLASH_{name}: {value!r}") from exc
+    if parsed < minimum:
+        raise ValueError(f"QUAIL_SPLASH_{name} must be >= {minimum}, got {parsed}")
+    return str(parsed)
+
+
+def _validated_options(limit=None):
+    if limit is None:
+        raw_limit = _setting("MAX_CONCURRENT", 4)
+        try:
+            limit = min(8, max(1, int(raw_limit)))
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid QUAIL_SPLASH_MAX_CONCURRENT: {raw_limit!r}"
+            ) from exc
+    kv_format = str(_setting("KV_FORMAT", "nvfp4")).strip().lower()
+    if kv_format not in _KV_FORMATS:
+        raise ValueError(f"invalid QUAIL_SPLASH_KV_FORMAT: {kv_format!r}")
+    activations = str(_setting("ACTIVATIONS", "bf16")).strip().lower()
+    if activations not in _ACTIVATIONS:
+        raise ValueError(f"invalid QUAIL_SPLASH_ACTIVATIONS: {activations!r}")
+    cached_states = str(_setting("CACHED_STATES", "")).strip().lower()
+    if cached_states not in _CACHED_STATES:
+        raise ValueError(f"invalid QUAIL_SPLASH_CACHED_STATES: {cached_states!r}")
+    default_context = str(_MAX_CONTEXT_TOKENS) if kv_format == "nvfp4" else "auto"
+    max_context = _parse_int_or_auto(
+        "MAX_CONTEXT", _setting("MAX_CONTEXT", default_context), minimum=1
+    )
+    if max_context != "auto" and int(max_context) > _MAX_CONTEXT_TOKENS:
+        raise ValueError(
+            f"QUAIL_SPLASH_MAX_CONTEXT must be <= {_MAX_CONTEXT_TOKENS}, "
+            f"got {max_context}"
+        )
+    max_memory = _parse_int_or_auto(
+        "MAX_MEMORY", _setting("MAX_MEMORY", 40569699104), minimum=1
+    )
+    max_cache_disk = _parse_int_or_auto(
+        "MAX_CACHE_DISK", _setting("MAX_CACHE_DISK", 17179869184), minimum=0
+    )
+    raw_spacing = _setting("CACHE_HISTORY_SPACING", 8192)
+    try:
+        spacing = int(raw_spacing)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid QUAIL_SPLASH_CACHE_HISTORY_SPACING: {raw_spacing!r}"
+        ) from exc
+    if spacing < 1:
+        raise ValueError(
+            f"QUAIL_SPLASH_CACHE_HISTORY_SPACING must be >= 1, got {spacing}"
+        )
+    spacing = max(4096, spacing)
+    return {
+        "limit": limit,
+        "kv_format": kv_format,
+        "activations": activations,
+        "cached_states": cached_states,
+        "max_context": max_context,
+        "max_memory": max_memory,
+        "max_cache_disk": max_cache_disk,
+        "spacing": spacing,
+    }
+
+
+def _drain_stderr(stream, tail):
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            for line in chunk.decode("utf-8", errors="replace").splitlines():
+                if line:
+                    tail.append(line)
+    except (OSError, ValueError):
+        pass
+    finally:
+        with suppress(OSError, ValueError):
+            stream.close()
+
+
+def _reap(process, drainer=None):
     try:
         if process.poll() is None:
             process.kill()
         process.wait()
     finally:
-        for stream in (process.stdin, process.stdout, process.stderr):
-            stream.close()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                with suppress(OSError, ValueError):
+                    stream.close()
+        if drainer is not None:
+            drainer.join(timeout=1.0)
+        if process.stderr is not None:
+            with suppress(OSError, ValueError):
+                process.stderr.close()
 
 
-def _spawn(command, record, children):
+def _spawn(command, record, children, stderr_tail=None):
     process = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -116,29 +216,35 @@ def _spawn(command, record, children):
         pass_fds=(record.fileno(),),
         env=dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1"),
     )
-    children.callback(_reap, process)
+    tail = stderr_tail if stderr_tail is not None else deque(maxlen=64)
+    drainer = Thread(
+        target=_drain_stderr,
+        args=(process.stderr, tail),
+        name="quail-splash-stderr",
+        daemon=True,
+    )
+    drainer.start()
+    children.callback(_reap, process, drainer)
     return process
 
 
 def _command(root, assembly, model, limit):
+    opts = _validated_options(limit=limit)
     directory = Path(
         _setting("CACHE_DIR", f"~/.cache/quail/splash/{model}")
     ).expanduser()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    spacing = max(4096, int(_setting("CACHE_HISTORY_SPACING", 8192)))
-    kv_format = _setting("KV_FORMAT", "nvfp4")
-    default_context = 1048576 if kv_format == "nvfp4" else "auto"
     command = [
         str(root / "engine/splash"),
         "serve-native",
         str(assembly),
-        str(_setting("MAX_CONTEXT", default_context)),
-        str(_setting("MAX_MEMORY", 40569699104)),
-        str(_setting("MAX_CACHE_DISK", 17179869184)),
+        opts["max_context"],
+        opts["max_memory"],
+        opts["max_cache_disk"],
         "--kv-format",
-        kv_format,
+        opts["kv_format"],
         "--activations",
-        _setting("ACTIVATIONS", "bf16"),
+        opts["activations"],
         "--idle-release",
         "off",
         "--persistent-cache",
@@ -146,12 +252,12 @@ def _command(root, assembly, model, limit):
         "--cache-dir",
         str(directory),
         "--max-concurrent-requests",
-        str(limit),
+        str(opts["limit"]),
         "--cache-history-spacing",
-        str(spacing),
+        str(opts["spacing"]),
     ]
-    if cached_states := _setting("CACHED_STATES", ""):
-        command.extend(["--cached-states", cached_states])
+    if opts["cached_states"]:
+        command.extend(["--cached-states", opts["cached_states"]])
     return command
 
 
@@ -210,6 +316,9 @@ class SplashClient:
         self.head_enabled = bool(int(_setting("HEAD_TOKENS", 1)))
         self.special_ids = set(tokenizer._special_tokens().values())
         self.copy_vocab = None
+
+    def is_healthy(self):
+        return bool(getattr(self.runtime, "ready", True))
 
     def close(self):
         self.resources.close()
@@ -310,7 +419,11 @@ class SplashClient:
             )
             text = self.tokenizer.decode(visible).decode(errors="replace")
             if isinstance(provider, LabelTrieMaskProvider):
-                if provider.labels.get(provider.state) is None:
+                if (
+                    done.reason != wire.FinishReason.STOP
+                    or not provider.stopped
+                    or provider.labels.get(provider.state) is None
+                ):
                     raise ValueError("Splash stopped before completing a label")
                 text = provider.labels[provider.state]
             if isinstance(provider, DocumentCopyMaskProvider):
@@ -473,9 +586,10 @@ class SplashEngine:
         return SupportResult.accept()
 
     def boot(self, spec, allowed_ids, *, device, resources):
+        opts = _validated_options()
+        limit = opts["limit"]
         root = Path(_setting("ROOT", DEFAULT_ROOT)).expanduser().resolve()
         wire, native = native_modules(root)
-        limit = min(8, max(1, int(_setting("MAX_CONCURRENT", 4))))
         target = Path(_setting("MODELS_DIR", "~/.omlx/models")).expanduser() / spec.name
         directory = _model_directory(root, target, spec.name)
         with ExitStack() as owned:
@@ -494,14 +608,21 @@ class SplashEngine:
                 stops = (stops,)
             command = _command(root, assembly, spec.name, limit)
             children = owned.enter_context(ExitStack())
+            stderr_tail = deque(maxlen=64)
             runtime = native.MultiplexedRuntime(
                 command,
                 pending_limit=limit,
-                process_factory=partial(_spawn, command, record, children),
+                process_factory=partial(_spawn, command, record, children, stderr_tail),
             )
             owned.callback(runtime.close)
             if not runtime.wait_ready():
-                raise RuntimeError("Splash failed before Ready")
+                detail = "; ".join(list(stderr_tail)[-5:])
+                msg = (
+                    f"Splash failed before Ready: {detail}"
+                    if detail
+                    else "Splash failed before Ready"
+                )
+                raise RuntimeError(msg)
             client = SplashClient(
                 wire,
                 native,
