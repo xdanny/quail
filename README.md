@@ -22,54 +22,50 @@ Quail is an [Apache DataFusion](https://datafusion.apache.org) extension:
 we use DataFusion to parse, plan, and run the rest of the SQL.
 
 [Documentation](https://fsdatalab.github.io/quail/docs) |
-[Quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart) |
+[Mac quickstart](docs/apple-silicon-mlx.md) |
 [QUAIL-B](https://github.com/fsdatalab/quail-bench) |
 [When to use Quail](https://fsdatalab.github.io/quail/docs/when-to-use)
 
-## Install
+## Apple Silicon (MLX / Splash / oMLX)
 
-Quail needs Python 3.12 and a
-[supported CUDA GPU](https://fsdatalab.github.io/quail/docs/user-guide/models).
+[xdanny/quail-mlx](https://github.com/xdanny/quail-mlx) runs SQL with native Splash 1.8.0 or a local oMLX HTTP server. The example uses `Qwen/Qwen4-35B-A3B` (3B active parameters per token), quantized for MLX.
+
+- **Qwen4 oQ6e** passed end-to-end testing with `incoai/Qwen4-35B-A3B-DFlash2`, BF16 activations, NVFP4 KV and INT8 cached states.
+- **Inkling 2 Mini** passed SQL planning only. Its Splash draft is `incoai/Inkling-2-Mini-DFlash2`. Select `int8` or `bf16` KV for Inkling.
 
 ```bash
-uv pip install quail-engine
+git clone https://github.com/xdanny/quail-mlx.git
+cd quail-mlx
+uv python install 3.12
+tools/build.sh --python 3.12
 ```
 
-The package is `quail-engine`, and you import it as `quail`.
-[Install from source](https://fsdatalab.github.io/quail/docs/contributing)
-to run the code on `main`, which can be ahead of the last release.
-
-## Example
-
-The query below keeps the reviews that discuss the ending, and labels
-each one as praise or a complaint. It runs Qwen3 4B on one H100:
+[Install the checkpoint, tokenizer, draft and Splash](docs/apple-silicon-mlx.md)
+first. Qwen4 used about 40 GB on the benchmark Mac. Unload it from oMLX before running Splash on a 64 GB Mac. Run the example with `.venv/bin/python`.
 
 ```python
 import pyarrow as pa
 import quail
 
 reviews = pa.table({
-    "id": ["r1", "r2", "r3"],
-    "body": [
-        "The ending was perfect and the cast was great.",
-        "Too long, and the ending made no sense.",
-        "Great music, but I want my money back.",
-    ],
+    "id": ["r1", "r2"],
+    "body": ["I loved the ending.", "The music was too loud."],
 })
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    backend="splash", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
+)
 with quail.Session(config=config) as session:
-    session.register("reviews", quail.DocumentProvider.from_table(reviews, id_col="id"))
-    result = session.sql("""
-        SELECT r.id, AI.CLASSIFY(r.body, ['praise', 'complaint']) AS kind
-        FROM reviews r
-        WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
-    """).collect()
-    print(result)
+    session.register("reviews", reviews, id_col="id")
+    sql = """SELECT r.id FROM reviews r
+             WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))"""
+    result = session.sql(sql).run()
+    print(result.report)
+    print(result.collect().to_pylist())
 ```
 
-`AI.IF` keeps a review when the model answers yes, and `AI.CLASSIFY`
-returns one of the two labels. Quail reads each review once for both
-functions, and classifies only the reviews that `AI.IF` keeps.
+Already sharing the model with other apps? Run `omlx serve --base-path ~/.omlx --headless`
+if the server is stopped and select `backend="omlx"` in the same example.
+For NVIDIA hardware, see the [upstream CUDA quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart).
 
 ## AI functions
 
@@ -82,6 +78,9 @@ functions, and classifies only the reviews that `AI.IF` keeps.
 | `AI.EXTRACT_SPAN` | The position of each `AI.EXTRACT` answer in the document |
 | `AI.MAP` | Open-ended text: the model's answer to your instruction, up to a token limit |
 | `AI.SAE_FEATURES` | The model's strongest internal features for the prompt |
+
+The Mac backends support `AI.IF` (including joins), `AI.CLASSIFY`, `AI.EXTRACT`,
+`AI.EXTRACT_SPAN`, and `AI.MAP`.
 
 The [SQL reference](https://fsdatalab.github.io/quail/docs/user-guide/sql)
 describes each function. The model decides which functions you can use;

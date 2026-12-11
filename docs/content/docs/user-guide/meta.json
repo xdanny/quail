@@ -8,7 +8,8 @@
     "results",
     "metrics",
     "server",
-    "models"
+    "models",
+    "apple-silicon-mlx"
   ],
   "defaultOpen": true
 }
