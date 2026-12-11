@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 
 import numpy as np
 import pyarrow as pa
 
-from quail.baselines.request_scheduling import num_prompt_tokens
+from quail.baselines.request_scheduling import (
+    NATIVE_COUNTERS,
+    native_counts,
+    num_prompt_tokens,
+)
 from quail.common.pairs import (
     allowed_members,
     members_by_partner,
@@ -41,6 +46,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
     requests = prompt_tokens = cached_tokens = 0
     started = time.perf_counter()
     stages = []
+    counts = Counter()
     for stage_index, question in enumerate(questions):
         evaluated = list(active)
         if body_texts is not None and question_texts is not None:
@@ -53,10 +59,14 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
                 {"prompt_token_ids": bodies[index] + list(question)}
                 for index in evaluated
             ]
-        outputs = (
-            client.generate(prompts, sampling_params, use_tqdm=False)
-            if prompts else []
-        )
+        if hasattr(client, "score_options"):
+            outputs = client.score_options(
+                prompts, sampling_params, [len(bodies[i]) for i in evaluated],
+                evaluated)
+            counts.update(native_counts(outputs))
+        else:
+            outputs = (client.generate(prompts, sampling_params, use_tqdm=False)
+                       if prompts else [])
         next_active = []
         for document, output in zip(evaluated, outputs):
             answer = bool(read_answer(output))
@@ -81,6 +91,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
         "cached_tokens": cached_tokens,
         "fresh_tokens": prompt_tokens - cached_tokens,
         "stages": stages,
+        **counts,
         "doc_cap": None,
     }
 
@@ -154,13 +165,15 @@ def _generation_counts(outputs) -> dict:
     for output in outputs:
         prompt_tokens += num_prompt_tokens(output)
         cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
-        generated = getattr(output, "num_generated_tokens",
-                            len(output.outputs[0].token_ids))
+        generated = getattr(output, "num_generated_tokens", None)
+        if generated is None:
+            generated = len(output.outputs[0].token_ids)
         generated_tokens += generated
         fed_back += max(generated - 1, 0)
     return {
         "prompt_tokens": prompt_tokens, "cached_tokens": cached_tokens,
         "fresh_tokens": prompt_tokens - cached_tokens + fed_back,
+        **native_counts(outputs),
         "generated_tokens": generated_tokens,
     }
 
@@ -331,8 +344,11 @@ def answer_documents(client, extracts, maps, bodies, texts, body_texts=None, *,
         result per map, each reporting the call's wall seconds.
     """
     started = time.perf_counter()
-    per_spec = generate_answers(client, [*extracts, *maps], bodies, body_texts,
-                                shuffled=shuffled)
+    if hasattr(client, "generate_fields"):
+        per_spec = client.generate_fields(extracts, maps, bodies, texts)
+    else:
+        per_spec = generate_answers(client, [*extracts, *maps], bodies, body_texts,
+                                    shuffled=shuffled)
     wall_s = time.perf_counter() - started
     extracted = [read_extractions(own, texts, wall_s)
                  for own in per_spec[:len(extracts)]]
@@ -470,6 +486,7 @@ def request_step(result, **details) -> dict:
         "wall_s": result.get("wall_s", result.get("wall", 0.0)),
         "requests": result.get("requests", details.get("pairs", 0)),
         **{name: result[name] for name in (
-            "prompt_tokens", "fresh_tokens", "cached_tokens", "generated_tokens")
+            "prompt_tokens", "fresh_tokens", "cached_tokens", "generated_tokens",
+            *NATIVE_COUNTERS)
            if name in result},
     }

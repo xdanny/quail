@@ -46,7 +46,7 @@ def test_request_backends_plan_validate_and_execute(monkeypatch):
     registry = built_in_registry()
     assert set(registry.backends) == {
         "quail", "stock_vllm", "pipelined_vllm", "shuffled_vllm", "ngram_vllm",
-        "dumb_vllm", "omlx"}
+        "dumb_vllm", "omlx", "splash"}
 
     for backend_name in ("stock_vllm", "pipelined_vllm"):
         session = _session(backend_name, documents=DOCS)

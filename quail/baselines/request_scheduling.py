@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import Counter
 
 MAX_SEQUENCES = 4_096
 MAX_BATCHED_TOKENS = 25_305
@@ -22,6 +23,25 @@ _ANSWER_WORD = re.compile(r"\b(TRUE|FALSE)\b", re.IGNORECASE)
 def num_prompt_tokens(output) -> int:
     """Count prompt tokens as tokenized by the serving engine."""
     return getattr(output, "num_prompt_tokens", len(output.prompt_token_ids))
+
+
+NATIVE_COUNTERS = (
+    "matched_prompt_tokens", "prefix_tokens", "deduplicated_tokens", "drafted_tokens",
+    "accepted_draft_tokens", "draft_cycles", "forced_tokens", "scored_requests",
+    "prefill_micros", "decode_micros", "wall_micros",
+)
+
+
+def native_counts(outputs):
+    counts = Counter()
+    for output in outputs:
+        counts.update(getattr(output, "native_metrics", {}))
+    return counts
+
+
+def scored_bit(output, true_ids, false_ids):
+    return max(output.logits[t] for t in true_ids) > max(
+        output.logits[t] for t in false_ids)
 
 
 def true_bit(output, true_ids) -> int:
@@ -405,7 +425,12 @@ def run_join_grouped(
         ]
 
     started = time.perf_counter()
-    outputs = client.generate(prompts, sampling_params, use_tqdm=False)
+    if hasattr(client, "score_options"):
+        anchors = [pairs[index][0] for index in order]
+        outputs = client.score_options(prompts, sampling_params,
+                                       [len(prefixes[a]) for a in anchors], anchors)
+    else:
+        outputs = client.generate(prompts, sampling_params, use_tqdm=False)
     bits = [read_answer(output) for output in outputs]
     wall = time.perf_counter() - started
     cached_by_output = [
@@ -426,6 +451,7 @@ def run_join_grouped(
         "fresh_tokens": prompt_tokens - cached_tokens,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
+        **native_counts(outputs),
         "cached_per_request": cached_per_request,
         "submission": submission,
     }
