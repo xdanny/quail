@@ -731,4 +731,49 @@ def test_invalid_splash_options_fail_before_model_prep(monkeypatch):
         engine.boot(
             MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
         )
+    monkeypatch.delenv("QUAIL_SPLASH_CACHED_STATES")
+    monkeypatch.setenv("QUAIL_SPLASH_HEAD_TOKENS", "typo")
+    with pytest.raises(ValueError, match="HEAD_TOKENS"):
+        engine.boot(
+            MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
+        )
     assert not called
+
+
+def test_zero_disk_cache_disables_persistent_cache_and_spawn_reaps_on_thread_error(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CACHE_DISK", "0")
+    cmd = splash._command(tmp_path, tmp_path / "asm", MODEL, 4)
+    assert cmd[cmd.index("--persistent-cache") + 1] == "off"
+    assert "--cache-dir" not in cmd
+    assert "--cache-history-spacing" not in cmd
+
+    record_path = tmp_path / "model.json"
+    record_path.write_text("{}")
+    spawned = []
+    real_popen = splash.subprocess.Popen
+
+    def track_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread limit")
+
+    monkeypatch.setattr(splash.subprocess, "Popen", track_popen)
+    monkeypatch.setattr(splash, "Thread", FailingThread)
+    with ExitStack() as stack:
+        record = stack.enter_context(record_path.open("rb"))
+        with pytest.raises(RuntimeError, match="thread limit"):
+            splash._spawn(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                record,
+                stack,
+            )
+    assert len(spawned) == 1 and spawned[0].poll() is not None

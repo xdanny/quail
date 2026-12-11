@@ -161,6 +161,13 @@ def _validated_options(limit=None):
             f"QUAIL_SPLASH_CACHE_HISTORY_SPACING must be >= 1, got {spacing}"
         )
     spacing = max(4096, spacing)
+    raw_head = str(_setting("HEAD_TOKENS", "1")).strip().lower()
+    if raw_head in ("1", "true"):
+        head_enabled = True
+    elif raw_head in ("0", "false"):
+        head_enabled = False
+    else:
+        raise ValueError(f"invalid QUAIL_SPLASH_HEAD_TOKENS: {raw_head!r}")
     return {
         "limit": limit,
         "kv_format": kv_format,
@@ -170,6 +177,7 @@ def _validated_options(limit=None):
         "max_memory": max_memory,
         "max_cache_disk": max_cache_disk,
         "spacing": spacing,
+        "head_enabled": head_enabled,
     }
 
 
@@ -223,17 +231,18 @@ def _spawn(command, record, children, stderr_tail=None):
         name="quail-splash-stderr",
         daemon=True,
     )
-    drainer.start()
+    try:
+        drainer.start()
+    except BaseException:
+        _reap(process)
+        raise
     children.callback(_reap, process, drainer)
     return process
 
 
-def _command(root, assembly, model, limit):
-    opts = _validated_options(limit=limit)
-    directory = Path(
-        _setting("CACHE_DIR", f"~/.cache/quail/splash/{model}")
-    ).expanduser()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _command(root, assembly, model, limit, opts=None):
+    opts = _validated_options(limit=limit) if opts is None else opts
+    persistent = opts["max_cache_disk"] != "0"
     command = [
         str(root / "engine/splash"),
         "serve-native",
@@ -248,14 +257,23 @@ def _command(root, assembly, model, limit):
         "--idle-release",
         "off",
         "--persistent-cache",
-        "on",
-        "--cache-dir",
-        str(directory),
+        "on" if persistent else "off",
         "--max-concurrent-requests",
         str(opts["limit"]),
-        "--cache-history-spacing",
-        str(opts["spacing"]),
     ]
+    if persistent:
+        directory = Path(
+            _setting("CACHE_DIR", f"~/.cache/quail/splash/{model}")
+        ).expanduser()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        command.extend(
+            [
+                "--cache-dir",
+                str(directory),
+                "--cache-history-spacing",
+                str(opts["spacing"]),
+            ]
+        )
     if opts["cached_states"]:
         command.extend(["--cached-states", opts["cached_states"]])
     return command
@@ -293,6 +311,7 @@ class SplashClient:
         resources,
         expected_vocab=0,
         expected_stops=(),
+        head_enabled=None,
     ):
         self.wire, self.native, self.runtime = wire, native, runtime
         self.resources = resources
@@ -313,7 +332,11 @@ class SplashClient:
         ):
             raise ValueError(f"incompatible Splash Ready: {ready!r}")
         self.limit = min(limit, ready.max_concurrent_requests)
-        self.head_enabled = bool(int(_setting("HEAD_TOKENS", 1)))
+        self.head_enabled = (
+            _validated_options(limit=self.limit)["head_enabled"]
+            if head_enabled is None
+            else bool(head_enabled)
+        )
         self.special_ids = set(tokenizer._special_tokens().values())
         self.copy_vocab = None
 
@@ -632,6 +655,7 @@ class SplashEngine:
                 owned,
                 expected_vocab=spec.vocab,
                 expected_stops=stops,
+                head_enabled=opts["head_enabled"],
             )
             client.resources = owned.pop_all()
         resources.callback(client.close)
