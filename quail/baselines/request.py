@@ -65,11 +65,14 @@ def execute_request_graph(context, backend, engine_state, boot):
 
 def _run_request_graph(context, backend, engine_state, boot, model_execution,
                        documents):
-    try:
-        import torch
-    except ImportError:
-        torch = None
-    if engine_state["client"].reset_prefix_cache() is False:
+    torch = None
+    if backend.requires_cuda:
+        try:
+            import torch
+        except ImportError:
+            pass
+    if (getattr(backend.engine, "reset_cache_per_region", True)
+            and engine_state["client"].reset_prefix_cache() is False):
         raise RuntimeError("request engine did not reset its prefix cache")
     if torch is not None and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
@@ -115,7 +118,7 @@ def request_runtimes() -> dict:
     return {RequestExecution.runtime_key: ModelNodeRuntime()}
 
 
-SUPPORTED_DEVICES = frozenset(DEVICES)
+SUPPORTED_DEVICES = frozenset(name for name, spec in DEVICES.items() if spec.cuda_name)
 
 
 def _warm_boot() -> dict:
@@ -180,7 +183,13 @@ class RequestBackend:
     def reads_document_text(self) -> bool:
         return bool(getattr(self.engine, "reads_document_text", False))
 
+    @property
+    def requires_cuda(self) -> bool:
+        return getattr(self.engine, "requires_cuda", True)
+
     def supports(self, model, device, gpus: int) -> SupportResult:
+        if hasattr(self.engine, "supports"):
+            return self.engine.supports(model, device, gpus)
         label = self.engine.label
         roles = getattr(self.engine, "roles", frozenset({"generative"}))
         if model.role not in roles:
@@ -230,7 +239,14 @@ class RequestBackend:
         """Boot the engine into the runtime state, or reuse the one there."""
         engine = context.runtime_state.get("engine")
         if engine is not None:
-            return engine, _warm_boot()
+            client = engine.settings.get("client")
+            if (
+                client is None
+                or not hasattr(client, "is_healthy")
+                or client.is_healthy()
+            ):
+                return engine, _warm_boot()
+            release_models(context.runtime_state)
         envelope = context.request.plan
         model = context.registry.model(envelope["model"])
         allowed_ids = sorted(set(

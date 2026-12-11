@@ -34,15 +34,19 @@ def release_models(state: dict) -> None:
         state: The runtime state of one backend configuration; each
             value has a close method. The dict is emptied.
     """
-    import torch
+    try:
+        import torch
+    except ImportError:
+        torch = None
 
-    initialized = torch.cuda.is_initialized()
+    initialized = torch is not None and torch.cuda.is_initialized()
     if initialized:
         torch.cuda.synchronize()
     for key in tuple(state):
         state[key].close()
         del state[key]
-    _release_vllm_parallel_state()
+    if initialized:
+        _release_vllm_parallel_state()
     gc.unfreeze()
     gc.collect()
     if initialized:

@@ -27,8 +27,10 @@ from quail.baselines.operators import (
     token_list,
 )
 from quail.baselines.request_scheduling import (
+    NATIVE_COUNTERS,
     canvas_answer,
     run_join_grouped,
+    scored_bit,
     text_answer,
     true_bit,
 )
@@ -50,7 +52,14 @@ class RequestModelExecution:
         self.document_texts = settings.get("document_texts", {})
         self.pairs = {}
         true_ids = set(settings["true_ids"])
-        if context.model.canvas_tokens == 1:
+        if hasattr(self.client, "score_options"):
+            true = tuple(dict.fromkeys(settings["true_ids"]))
+            false = tuple(dict.fromkeys(settings["false_ids"]))
+            if not true or not false or set(true).intersection(false):
+                raise ValueError("boolean score options must be disjoint and nonempty")
+            self.sampling_params = true + false
+            self.read_answer = partial(scored_bit, true_ids=true, false_ids=false)
+        elif context.model.canvas_tokens == 1:
             self.read_answer = partial(
                 canvas_answer, true_ids=true_ids,
                 false_ids=set(settings["false_ids"]))
@@ -71,6 +80,8 @@ class RequestModelExecution:
         self.submit_text = bool(getattr(self.client, "accepts_text", False))
 
     def _classify(self, spec, bodies) -> dict:
+        if hasattr(self.client, "classify"):
+            return self.client.classify(spec, bodies)
         if self.decides:
             return choose_documents(self.client, spec, bodies)
         return classify_documents(self.client, spec, bodies)
@@ -127,6 +138,10 @@ class RequestModelExecution:
 
         for alias in node.aliases:
             outputs[f"rows:{alias}"] = Rows({alias: document_ids(survivors[alias])})
+        native = {}
+        if hasattr(self.client, "score_options"):
+            for name in (*NATIVE_COUNTERS, "cached_tokens", "generated_tokens"):
+                native[name] = sum(step.setdefault(name, 0) for step in steps)
         wall_s = time.perf_counter() - started
         return NodeResult(
             outputs,
@@ -148,6 +163,7 @@ class RequestModelExecution:
                     "prompt_tokens": sum(step["prompt_tokens"] for step in steps),
                     "requests": sum(step["requests"] for step in steps),
                     "capacity": dict(self.capacity),
+                    **native,
                 },
             ),
         )

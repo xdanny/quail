@@ -26,7 +26,7 @@ class QuailBackend:
     locates_answers_in_text = True
 
     def supports(self, model, device, gpus: int) -> SupportResult:
-        if device.name not in DEVICES:
+        if device.name not in DEVICES or not DEVICES[device.name].cuda_name:
             return SupportResult.reject(
                 f"Quail does not support device {device.name!r}")
         if model.arch not in supported_archs():

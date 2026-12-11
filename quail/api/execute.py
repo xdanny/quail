@@ -374,14 +374,14 @@ def _execute_region(query, physical_executor, on_backend_ready,
                       node.location is ExecutionLocation.GPU_EXECUTOR
                       for node in plan.nodes)
     if has_compute and physical_executor is None:
-        problem = gpu_problem()
+        backend = query.session.registry.backend(plan.backend)
+        problem = gpu_problem() if getattr(backend, "requires_cuda", True) else None
         if problem is not None:
             raise RuntimeError(
                 f"cannot run the model in this process: {problem}. "
                 "Run your Session in a process with a CUDA GPU "
                 "and the backend installed."
             )
-    if has_compute and physical_executor is None:
         _prepare_backend(plan, query.session.registry)
     if has_compute and on_backend_ready is not None:
         on_backend_ready()
