@@ -593,5 +593,5 @@ def test_command_defaults_and_cached_states(tmp_path, monkeypatch):
     monkeypatch.setenv("QUAIL_SPLASH_CACHED_STATES", "exact")
     cmd_bf16 = splash._command(tmp_path, tmp_path / "asm", MODEL, 8)
     assert cmd_bf16[3] == "auto"
-    assert "--kv-format" in cmd_bf16 and cmd_bf16[cmd_bf16.index("--kv-format") + 1] == "bf16"
-    assert "--cached-states" in cmd_bf16 and cmd_bf16[cmd_bf16.index("--cached-states") + 1] == "exact"
+    assert cmd_bf16[cmd_bf16.index("--kv-format") + 1] == "bf16"
+    assert cmd_bf16[cmd_bf16.index("--cached-states") + 1] == "exact"
