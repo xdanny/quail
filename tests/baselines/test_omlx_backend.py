@@ -235,23 +235,13 @@ def test_parallel_requests_keep_input_order_and_each_limit():
     assert [out.outputs[0].text for out in outputs] == ["3", "5"]
 
 
-def test_boolean_retry_recovers_unconstrained_prose_and_rejects_ambiguous():
-    answers = iter(["The", "FALSE.", "The", "TRUE or FALSE"])
+def test_boolean_retry_recovers_standalone_and_rejects_negated_prose():
+    answers = iter(["The", "FALSE.", "The", "not true.", "The", "TRUE or FALSE"])
     sent = []
 
     def respond(request):
         sent.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"text": next(answers)}],
-                "usage": {
-                    "prompt_tokens": 20,
-                    "completion_tokens": 2,
-                    "prompt_tokens_details": {"cached_tokens": 18},
-                },
-            },
-        )
+        return httpx.Response(200, json={"choices": [{"text": next(answers)}]})
 
     tokenizer = Tokenizer(TOKENIZER)
     true_id = int(tokenizer.encode("TRUE")[0])
@@ -269,17 +259,23 @@ def test_boolean_retry_recovers_unconstrained_prose_and_rejects_ambiguous():
             turn_suffix=suffix,
         )
         stack.callback(client.close)
-        prompt = {
-            "prompt_token_ids": tokenizer.encode("Question?" + suffix).tolist()
-        }
+        base_prompt = "Question?" + suffix
+        prompt = {"prompt_token_ids": tokenizer.encode(base_prompt).tolist()}
         params = dict(
             client.decode_params(1), allowed_token_ids=(true_id, false_id)
         )
         out = client.generate([prompt], params)[0]
         assert out.outputs[0].token_ids == [false_id]
-        assert out.num_cached_tokens == 36
-        assert "strictly one word" in sent[-1]["prompt"]
-        assert sent[-1]["max_tokens"] == 8
+        assert out.num_requests == 2
+        retry_len = len(tokenizer.encode(sent[1]["prompt"]))
+        assert out.num_prompt_tokens == len(prompt["prompt_token_ids"]) + retry_len
+        expected_gen = len(tokenizer.encode("The")) + len(tokenizer.encode("FALSE."))
+        assert out.num_generated_tokens == expected_gen
+        assert "strictly one word" in sent[1]["prompt"]
+        assert sent[1]["max_tokens"] == 8
+        # "not true." must NEVER be flipped into TRUE
+        with pytest.raises(ValueError, match="invalid boolean"):
+            client.generate([prompt], params)
         with pytest.raises(ValueError, match="invalid boolean"):
             client.generate([prompt], params)
 

@@ -61,7 +61,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
         for document, output in zip(evaluated, outputs):
             answer = bool(read_answer(output))
             answers[(document, stage_index)] = answer
-            requests += 1
+            requests += int(getattr(output, "num_requests", 1) or 1)
             prompt_tokens += num_prompt_tokens(output)
             cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
             if answer:

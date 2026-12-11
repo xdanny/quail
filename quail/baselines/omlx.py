@@ -47,7 +47,10 @@ def _connection():
     )
 
 
-_BOOLEAN_WORD = re.compile(r"\b(TRUE|FALSE)\b", re.IGNORECASE)
+_BOOLEAN_STANDALONE = re.compile(
+    r"""^\s*(?:answer\s*:\s*)?[*_`"']*\s*(TRUE|FALSE)\s*[*_`"'.!?,;:]*\s*$""",
+    re.IGNORECASE,
+)
 _BOOLEAN_RETRY_CUE = "\nRespond with strictly one word: TRUE or FALSE."
 
 
@@ -92,9 +95,9 @@ class OmlxClient:
             return self._boolean_token(text, tokens, allowed)
         except ValueError:
             pass
-        found = {match.upper() for match in _BOOLEAN_WORD.findall(text)}
-        if len(found) == 1:
-            word = next(iter(found))
+        match = _BOOLEAN_STANDALONE.match(text)
+        if match is not None:
+            word = match.group(1).upper()
             spelling = self.tokenizer.encode(word)
             if len(spelling) and int(spelling[0]) in allowed:
                 return [int(spelling[0])]
@@ -129,14 +132,16 @@ class OmlxClient:
         if allowed is not None:
             body["logit_bias"] = {str(token): 100.0 for token in allowed}
         text, usage, cached = self._post_completion(body)
+        requests = 1
         prompt_tokens = usage.get("prompt_tokens", len(ids))
-        generated_tokens = usage.get("completion_tokens")
         with self.tokenizer_lock:
-            tokens = self.tokenizer.encode(text).tolist()
+            raw_tokens = self.tokenizer.encode(text).tolist()
+            generated_tokens = usage.get("completion_tokens", len(raw_tokens))
+            tokens = raw_tokens
             retry_prompt = None
             if allowed is not None:
                 try:
-                    tokens = self._boolean_token(text, tokens, allowed)
+                    tokens = self._boolean_token(text, raw_tokens, allowed)
                 except ValueError:
                     retry_prompt = self._retry_boolean_prompt(prompt_text)
                     if retry_prompt is None:
@@ -144,23 +149,25 @@ class OmlxClient:
         if retry_prompt is not None:
             retry_body = dict(body, prompt=retry_prompt, max_tokens=8)
             retry_text, retry_usage, retry_cached = self._post_completion(retry_body)
+            requests += 1
             with self.tokenizer_lock:
+                retry_prompt_len = (
+                    retry_usage["prompt_tokens"]
+                    if "prompt_tokens" in retry_usage
+                    else len(self.tokenizer.encode(retry_prompt))
+                )
                 retry_tokens = self.tokenizer.encode(retry_text).tolist()
                 tokens = self._boolean_from_retry(retry_text, retry_tokens, allowed)
             text = retry_text
             cached += retry_cached
-            prompt_tokens += retry_usage.get("prompt_tokens", len(ids))
-            if generated_tokens is not None:
-                generated_tokens += retry_usage.get(
-                    "completion_tokens", len(retry_tokens)
-                )
+            prompt_tokens += retry_prompt_len
+            generated_tokens += retry_usage.get("completion_tokens", len(retry_tokens))
         return SimpleNamespace(
             prompt_token_ids=ids,
+            num_requests=requests,
             num_cached_tokens=cached,
             num_prompt_tokens=prompt_tokens,
-            num_generated_tokens=(
-                len(tokens) if generated_tokens is None else generated_tokens
-            ),
+            num_generated_tokens=generated_tokens,
             outputs=[SimpleNamespace(text=text, token_ids=tokens)],
         )
 
