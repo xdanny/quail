@@ -1,0 +1,7 @@
+name = "qwen4-35b-oq6e-mtp"
+base = "qwen4-35b-a3b-fp8"
+hf_name = "~/.omlx/models/qwen4-35b-oq6e-mtp"
+revision = ""
+w_mem_bytes = 40_569_699_104
+# FP8 is Quail's nearest planning precision to oQ6.
+weight_precision = "fp8"

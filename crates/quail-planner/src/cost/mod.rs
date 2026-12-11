@@ -83,17 +83,21 @@ mod tests {
     }
 
     #[test]
-    fn every_built_in_model_pins_a_commit_sha() {
+    fn remote_models_pin_a_commit_and_local_models_use_their_directory() {
         for (name, model) in read_models(&data("models")).unwrap() {
             assert!(
                 !model.hf_name.is_empty(),
                 "{name}: built-in model spec must set hf_name",
             );
-            assert!(
-                is_commit_sha(&model.revision),
-                "{name}: built-in model spec must pin revision to a 40-char commit SHA, got {:?}",
-                model.revision,
-            );
+            if model.hf_name.starts_with("~/") {
+                assert!(model.revision.is_empty());
+            } else {
+                assert!(
+                    is_commit_sha(&model.revision),
+                    "{name}: built-in model spec must pin revision to a 40-char commit SHA, got {:?}",
+                    model.revision,
+                );
+            }
             if let Some(sae) = &model.sae {
                 assert!(
                     !sae.hf_name.is_empty(),

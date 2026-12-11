@@ -1,0 +1,34 @@
+name = "inkling-2-mini-native"
+hf_name = "~/.omlx/models/inkling-2-mini-native"
+revision = ""
+arch = "inkling2_loop"
+# The text model applies 24 distinct layers, repeating its middle 12 three times.
+# The planner counts physical layers and uses effective active parameters for work.
+params = 5_400_000_000
+layers = 24
+hidden = 2304
+num_q_heads = 24
+num_kv_heads = 8
+d_head = 128
+ffn_width = 1152
+experts = 128
+experts_active = 8
+expert_intermediate = 1152
+w_bytes = 0.5625
+w_mem_bytes = 21_169_911_613
+weight_precision = "fp4"
+vocab = 201024
+sliding_window = 1024
+layer_kinds = [
+    "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "sliding_attention", "full_attention",
+]
+turn_prefix = "<|message_system|><|content_text|>You are an expert at text analysis<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>"
+turn_suffix = "<|end_message|><|message_model|><|content_text|>"
+prompt_format = "inkling2-chat-text-analysis-v1"

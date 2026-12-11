@@ -20,7 +20,6 @@ import _quail_native
 import numpy as np
 import pyarrow as pa
 
-from helpers.planted_model import PlantedModel, load
 from quail.execution.finished import region_hint
 from quail.physical import AiExtract, AiJoin, AiMap
 from quail.physical.plan import graph_from_envelope
@@ -340,6 +339,7 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
         gpus: How many GPUs the run has.
     """
     from helpers.fakes import fake_readout
+    from helpers.planted_model import PlantedModel, load
     from quail.backends.quail.executor.readout import AnswerRows, AsyncAnswers
     from quail.backends.quail.graph import payload_tables, serve_region
     from quail.builtins import built_in_registry

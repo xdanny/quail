@@ -19,6 +19,11 @@ MAX_BATCHED_TOKENS = 25_305
 _ANSWER_WORD = re.compile(r"\b(TRUE|FALSE)\b", re.IGNORECASE)
 
 
+def num_prompt_tokens(output) -> int:
+    """Count prompt tokens as tokenized by the serving engine."""
+    return getattr(output, "num_prompt_tokens", len(output.prompt_token_ids))
+
+
 def true_bit(output, true_ids) -> int:
     """Read one token from a request restricted to TRUE/FALSE tokens."""
     tokens = output.outputs[0].token_ids
@@ -413,7 +418,7 @@ def run_join_grouped(
     answers = [bits[position] for position in submitted_at]
     cached_per_request = [cached_by_output[position]
                           for position in submitted_at]
-    prompt_tokens = sum(len(output.prompt_token_ids) for output in outputs)
+    prompt_tokens = sum(num_prompt_tokens(output) for output in outputs)
     cached_tokens = sum(cached_per_request)
     return {
         "wall": wall,

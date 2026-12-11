@@ -7,6 +7,7 @@ import time
 import numpy as np
 import pyarrow as pa
 
+from quail.baselines.request_scheduling import num_prompt_tokens
 from quail.common.pairs import (
     allowed_members,
     members_by_partner,
@@ -61,7 +62,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
             answer = bool(read_answer(output))
             answers[(document, stage_index)] = answer
             requests += 1
-            prompt_tokens += len(output.prompt_token_ids)
+            prompt_tokens += num_prompt_tokens(output)
             cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
             if answer:
                 next_active.append(document)
@@ -151,9 +152,10 @@ def _generation_counts(outputs) -> dict:
     """Count prompt reuse and generated tokens fed into later decode steps."""
     prompt_tokens = cached_tokens = generated_tokens = fed_back = 0
     for output in outputs:
-        prompt_tokens += len(output.prompt_token_ids)
+        prompt_tokens += num_prompt_tokens(output)
         cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
-        generated = len(output.outputs[0].token_ids)
+        generated = getattr(output, "num_generated_tokens",
+                            len(output.outputs[0].token_ids))
         generated_tokens += generated
         fed_back += max(generated - 1, 0)
     return {

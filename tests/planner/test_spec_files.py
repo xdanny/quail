@@ -48,12 +48,15 @@ def test_every_built_in_model_loads_with_its_file_name():
     assert all(name == spec.name for name, spec in DEVICES.items())
 
 
-def test_every_built_in_model_pins_a_commit_sha():
+def test_remote_models_pin_a_commit_and_local_models_use_their_directory():
     for name, spec in MODELS.items():
         assert spec.hf_name, f"{name}: built-in model spec must set hf_name"
-        assert COMMIT_SHA.fullmatch(spec.revision), (
-            f"{name}: pin revision to a 40-char commit SHA, got {spec.revision!r}"
-        )
+        if spec.hf_name.startswith("~/"):
+            assert spec.revision == ""
+        else:
+            assert COMMIT_SHA.fullmatch(spec.revision), (
+                f"{name}: pin revision to a 40-char commit SHA, got {spec.revision!r}"
+            )
         if spec.sae is not None:
             assert spec.sae.hf_name, f"{name}: built-in SAE spec must set hf_name"
             assert COMMIT_SHA.fullmatch(spec.sae.revision), (

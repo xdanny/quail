@@ -1,0 +1,11 @@
+name = "apple-m5-pro-64gb"
+mem_bytes = 68_719_476_736
+# Estimated planning coefficients for unified memory and GPU arithmetic.
+# These are not measurements of oMLX or native low-precision instruction rates.
+hbm_bw = 307e9
+fp4_flops = 20e12
+fp8_flops = 20e12
+bf16_flops = 20e12
+fp32_flops = 10e12
+usd_per_hour = 0.0
+price_source = "Owned local device; excludes electricity and depreciation"

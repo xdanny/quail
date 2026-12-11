@@ -22,7 +22,7 @@ from .qwen3 import qwen3_spec
 MODELS = read_models()
 DEVICES = read_devices()
 MODAL_GPU_USD_PER_HOUR = {
-    name: device.usd_per_hour for name, device in DEVICES.items()}
+    name: device.usd_per_hour for name, device in DEVICES.items() if device.modal_gpu}
 
 QWEN3_4B_FP8 = MODELS["qwen3-4b-fp8"]
 QWEN3_32B_FP8 = MODELS["qwen3-32b-fp8"]
