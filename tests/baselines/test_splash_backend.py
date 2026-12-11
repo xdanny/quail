@@ -578,3 +578,20 @@ def test_native_process_exits_before_assembly_unlock_on_failure_and_close(
                 engine.boot(spec, [], device=DEVICES[DEVICE], resources=stack)
         assert len(children) == 1 and children[0].returncode is not None
         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_command_defaults_and_cached_states(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUAIL_SPLASH_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("QUAIL_SPLASH_KV_FORMAT", raising=False)
+    monkeypatch.delenv("QUAIL_SPLASH_MAX_CONTEXT", raising=False)
+    monkeypatch.delenv("QUAIL_SPLASH_CACHED_STATES", raising=False)
+    cmd = splash._command(tmp_path, tmp_path / "asm", MODEL, 4)
+    assert cmd[3] == "1048576"
+    assert "--cached-states" not in cmd
+
+    monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "bf16")
+    monkeypatch.setenv("QUAIL_SPLASH_CACHED_STATES", "exact")
+    cmd_bf16 = splash._command(tmp_path, tmp_path / "asm", MODEL, 8)
+    assert cmd_bf16[3] == "auto"
+    assert "--kv-format" in cmd_bf16 and cmd_bf16[cmd_bf16.index("--kv-format") + 1] == "bf16"
+    assert "--cached-states" in cmd_bf16 and cmd_bf16[cmd_bf16.index("--cached-states") + 1] == "exact"

@@ -126,15 +126,17 @@ def _command(root, assembly, model, limit):
     ).expanduser()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     spacing = max(4096, int(_setting("CACHE_HISTORY_SPACING", 8192)))
-    return [
+    kv_format = _setting("KV_FORMAT", "nvfp4")
+    default_context = 1048576 if kv_format == "nvfp4" else "auto"
+    command = [
         str(root / "engine/splash"),
         "serve-native",
         str(assembly),
-        str(_setting("MAX_CONTEXT", 1048576)),
+        str(_setting("MAX_CONTEXT", default_context)),
         str(_setting("MAX_MEMORY", 40569699104)),
         str(_setting("MAX_CACHE_DISK", 17179869184)),
         "--kv-format",
-        _setting("KV_FORMAT", "nvfp4"),
+        kv_format,
         "--activations",
         _setting("ACTIVATIONS", "bf16"),
         "--idle-release",
@@ -148,6 +150,9 @@ def _command(root, assembly, model, limit):
         "--cache-history-spacing",
         str(spacing),
     ]
+    if cached_states := _setting("CACHED_STATES", ""):
+        command.extend(["--cached-states", cached_states])
+    return command
 
 
 @dataclass
