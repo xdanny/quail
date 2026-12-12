@@ -1,6 +1,8 @@
 """Answer Splash protocol 18 requests from the test oracle without loading weights."""
 
+import itertools
 import json
+import math
 import os
 import shlex
 import struct
@@ -35,7 +37,7 @@ def _text_columns(tables: dict) -> list[tuple[str, list[str]]]:
     return extracted
 
 
-def _plant_truth(tables: dict, oracle) -> dict:
+def _plant_truth(tables: dict, oracle, score_prompts) -> dict:
     extracted = _text_columns(tables)
     primary_alias, primary_docs = extracted[0]
     count = len(primary_docs)
@@ -45,7 +47,7 @@ def _plant_truth(tables: dict, oracle) -> dict:
         by_question = next(iter(oracle.filters.values()))
         filters = [bool(bit) for bit in next(iter(by_question.values()))]
     else:
-        filters = [i % 2 == 0 for i in range(count)]
+        filters = []
 
     joins = []
     partner_docs = []
@@ -66,6 +68,16 @@ def _plant_truth(tables: dict, oracle) -> dict:
                 for i in range(count)
             ]
 
+    scores = {}
+    for question, aliases in score_prompts.items():
+        spec = SimpleNamespace(aliases=aliases, query_template=question, name=question)
+        documents = dict(extracted)
+        oracle.texts.update(documents)
+        scores[question] = {
+            ",".join(map(str, ids)): oracle.score(spec, ids)
+            for ids in itertools.product(*(range(len(documents[a])) for a in aliases))
+        }
+
     labels = []
     if callable(oracle.labels):
         labels = [oracle.labels(None, (i,)) for i in range(count)]
@@ -82,6 +94,7 @@ def _plant_truth(tables: dict, oracle) -> dict:
     spec = SimpleNamespace(name="map", question="")
     maps = [oracle.maps(spec, i) for i in range(count)]
     return {
+        "scores": scores,
         "primary": primary_docs,
         "partner": partner_docs,
         "filters": filters,
@@ -92,7 +105,7 @@ def _plant_truth(tables: dict, oracle) -> dict:
     }
 
 
-def install_oracle(tmp_path, monkeypatch, *, tables, oracle):
+def install_oracle(tmp_path, monkeypatch, *, tables, oracle, score_prompts=None):
     """Route native Splash protocol 18 requests to a subprocess backed by Oracle."""
     import pytest
 
@@ -123,13 +136,13 @@ def install_oracle(tmp_path, monkeypatch, *, tables, oracle):
     monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "4")
     monkeypatch.delenv("QUAIL_SPLASH_ISOLATE_QUERIES", raising=False)
     truth_path = root_dir / "oracle.json"
-    truth_path.write_text(json.dumps(_plant_truth(tables, oracle)))
+    truth_path.write_text(json.dumps(_plant_truth(tables, oracle, score_prompts or {})))
     monkeypatch.setenv("QUAIL_SPLASH_ORACLE", str(truth_path))
 
 
 def _match_index(text: str, candidates: list[str]) -> int | None:
     order = sorted(
-        range(len(candidates)), key=lambda i: len(candidates[i]), reverse=True
+        range(len(candidates)), key=lambda i: len(candidates[i] or ""), reverse=True
     )
     for index in order:
         if candidates[index] and candidates[index] in text:
@@ -224,21 +237,32 @@ def main():
             if length <= 1:
                 selected = {options[0]}
             else:
-                keep = (
-                    planted["joins"][row][partner]
-                    if partner is not None and planted["joins"]
-                    else planted["filters"][row]
-                )
                 true_tokens = {
                     int(tokenizer.encode(word)[0])
-                    for word in ("TRUE", " TRUE", "true", " true")
+                    for word in ("TRUE", " TRUE", "True", " True")
                 }
                 false_tokens = {
                     int(tokenizer.encode(word)[0])
-                    for word in ("FALSE", " FALSE", "false", " false")
+                    for word in ("FALSE", " FALSE", "False", " False")
                 }
                 if true_tokens & set(options) and false_tokens & set(options):
-                    selected = true_tokens if keep else false_tokens
+                    scores = next((values for question, values in
+                                   planted["scores"].items() if question in text), None)
+                    if scores is not None:
+                        key = str(row) if partner is None else f"{row},{partner}"
+                        keep = scores[key]
+                    elif partner is not None and planted["joins"]:
+                        keep = planted["joins"][row][partner]
+                    else:
+                        keep = planted["filters"][row]
+                    if isinstance(keep, float):
+                        temperature = MODELS["qwen4-35b-oq6e-mtp"].answer_temperature
+                        margin = (-30.0 if keep <= 0 else 30.0 if keep >= 1
+                                  else math.log(keep / (1.0 - keep)))
+                        logits = [temperature * margin if token in true_tokens else 0.0
+                                  for token in options]
+                    else:
+                        selected = true_tokens if keep else false_tokens
                 elif planted["labels"]:
                     label = planted["labels"][row]
                     selected = {
@@ -247,7 +271,8 @@ def main():
                     }
                 else:
                     raise ValueError("Oracle has no planted score or label answer")
-            logits = [float(token in selected) for token in options]
+            if not logits:
+                logits = [float(token in selected) for token in options]
         elif constraint == wire.ConstraintMode.TOKEN_MASK:
             candidates = []
             label = (

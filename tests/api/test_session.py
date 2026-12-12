@@ -1,5 +1,6 @@
 """End-to-end Session tests with a fake executor."""
 
+import json
 import re
 
 import pyarrow as pa
@@ -302,3 +303,50 @@ def test_invalid_sql_reports_plain_compile_errors():
             with pytest.raises((RuntimeError, CompileError)) as error:
                 context.explain(bad_sql)
             assert fragment in str(error.value), bad_sql
+
+
+def test_splash_uses_one_installed_assembly_for_tokenization_and_execution(
+        tmp_path, monkeypatch):
+    from quail.backends.splash import SplashEngine
+    from quail.specs import DEVICES, MODELS
+    from quail.specs.files import splash_installed_assembly
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPLASH_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("QUAIL_SPLASH_MODEL_DIR", raising=False)
+    monkeypatch.delenv("QUAIL_SPLASH_MODELS_DIR", raising=False)
+    config = EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb")
+    model = MODELS[config.model]
+    root = tmp_path / "models" / ".resolved"
+
+    def install(name, suffix):
+        entry = root / name
+        (entry / "target").mkdir(parents=True)
+        (entry / "target" / "part.safetensors").touch()
+        (entry / "tokenizer").symlink_to(TOKENIZER, target_is_directory=True)
+        (entry / "model.json").write_text(json.dumps({"model": model.name + suffix}))
+        return entry
+
+    install("invalid", "-deadbeeg")
+    broken = install("broken", "")
+    (broken / "target" / "missing").symlink_to(tmp_path / "gone")
+    assert splash_installed_assembly(model) is None
+    plain = install("plain", "")
+    chosen = install("chosen", "-deadBEEF")
+    (chosen / "draft").mkdir()
+    (chosen / "draft" / "draft.safetensors").touch()
+    assert splash_installed_assembly(model) == chosen
+    with quail.Session(config) as session:
+        assert session.tokenizer("hello")
+    engine = SplashEngine()
+    device = DEVICES[config.device]
+    automatic = engine.runtime_key(model, device)
+    assert str(chosen.resolve()) in automatic
+    assert (str((chosen / "target" / "part.safetensors").resolve()),) in automatic
+    assert (str((chosen / "draft" / "draft.safetensors").resolve()),) in automatic
+    monkeypatch.setenv("QUAIL_SPLASH_MODEL_DIR", str(chosen))
+    assert splash_installed_assembly(model) is None
+    assert engine.runtime_key(model, device) == automatic
+    monkeypatch.delenv("QUAIL_SPLASH_MODEL_DIR")
+    monkeypatch.setenv("QUAIL_SPLASH_MODELS_DIR", str(plain))
+    assert splash_installed_assembly(model) is None

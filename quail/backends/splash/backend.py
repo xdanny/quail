@@ -26,6 +26,7 @@ from threading import Lock, Thread
 from types import SimpleNamespace
 from typing import BinaryIO
 
+import numpy as np
 from gigatoken import Tokenizer
 
 from quail.backends.hardware import native_kv, splash_support
@@ -40,7 +41,9 @@ from quail.specs import SupportResult
 from quail.specs.files import (
     model_tokenizer_file,
     splash_draft_directory,
+    splash_installed_assembly,
     splash_model_directory,
+    tokenizer_file_in,
 )
 
 
@@ -87,9 +90,17 @@ def _setting(name, default):
     return os.environ.get("QUAIL_SPLASH_" + name, default)
 
 
-def _model_directory(root, target, spec):
+def _assembly(spec, target):
     if assembly := _setting("MODEL_DIR", ""):
         return Path(assembly).expanduser()
+    if not target.is_dir():
+        return splash_installed_assembly(spec)
+    return None
+
+
+def _model_directory(root, target, spec):
+    if assembly := _assembly(spec, target):
+        return assembly
     command = [root / "python/bin/python3", "-B", "-P", "-m", "install.local", target]
     if draft := splash_draft_directory(spec, target):
         command.extend(["--draft-model", draft])
@@ -590,32 +601,54 @@ class SplashClient:
             ]
         )
 
-    def classify(self, spec, bodies):
+    def _label_probabilities(self, trie, labels, prompts, bodies, temperature):
+        outputs = []
+        paths = {(): np.ones(len(prompts))}
+        weights = {label: np.zeros(len(prompts)) for label in labels}
+        for prefix in sorted(trie.children, key=len):
+            children, terminal = trie.choices(prefix)
+            stops = tuple(trie.stops) if terminal else ()
+            options = (*children, *stops)
+            if len(options) == 1:
+                paths[children[options[0]]] = paths[prefix]
+                continue
+            logits = {}
+            for start in range(0, len(options), 255):
+                batch = options[start:start + 255]
+                if len(batch) == 1:
+                    batch = options[-2:]
+                results = self.score_options(
+                    [{"prompt_token_ids": prompt + prefix} for prompt in prompts],
+                    batch, map(len, bodies), range(len(bodies)))
+                outputs.extend(results)
+                for token in batch:
+                    logits[token] = np.array([out.logits[token] for out in results])
+            scores = np.stack([logits[token] for token in options]) / temperature
+            scores = np.exp(scores - scores.max(axis=0))
+            shares = paths[prefix] * scores / scores.sum(axis=0)
+            for path, share in zip(children.values(), shares):
+                paths[path] = share
+            if terminal:
+                paths[prefix] = shares[len(children):].sum(axis=0)
+        for path, label in trie.labels.items():
+            weights[label] = np.maximum(weights[label], paths[path])
+        probabilities = np.stack(list(weights.values()), axis=1)
+        return outputs, probabilities / probabilities.sum(axis=1, keepdims=True)
+
+    def classify(self, spec, bodies, *, temperature=1.0):
         started = time.perf_counter()
         trie = LabelTrieMaskProvider(spec, self.tokenizer, self.ready, self.special_ids)
         longest = max(map(len, trie.labels))
-        options = tuple(path[0] for path in trie.labels)
         prompts = [tuple(body) + tuple(spec.tail_token_ids) for body in bodies]
+        probabilities = None
         if len(spec.labels) == 1:
             outputs = []
             predictions = list(spec.labels) * len(bodies)
-        elif longest == 1 and len(options) <= 255:
-            outputs = self.score_options(
-                [{"prompt_token_ids": prompt} for prompt in prompts],
-                options,
-                map(len, bodies),
-                range(len(bodies)),
-            )
-            by_label = defaultdict(list)
-            for path, label in trie.labels.items():
-                by_label[label].append(path[0])
-            predictions = [
-                max(
-                    spec.labels,
-                    key=lambda label: max(output.logits[t] for t in by_label[label]),
-                )
-                for output in outputs
-            ]
+            probabilities = np.ones((len(bodies), 1))
+        elif spec.probabilities or (longest == 1 and len(trie.labels) <= 255):
+            outputs, probabilities = self._label_probabilities(
+                trie, spec.labels, prompts, bodies, temperature)
+            predictions = [spec.labels[index] for index in probabilities.argmax(axis=1)]
         else:
             outputs = self.run(
                 [
@@ -632,6 +665,7 @@ class SplashClient:
             predictions = [out.outputs[0].text for out in outputs]
         return dict(
             labels=predictions,
+            probabilities=probabilities,
             unmatched=0,
             requests=len(outputs),
             wall_s=time.perf_counter() - started,
@@ -677,7 +711,7 @@ def _resolved_shards(target: Path) -> tuple[Path, ...]:
 
 
 def _resolved_target(spec, assembly=None) -> Path:
-    chosen = assembly or _setting("MODEL_DIR", "")
+    chosen = assembly or _assembly(spec, splash_model_directory(spec))
     if chosen:
         assembly_path = Path(chosen).expanduser().resolve()
         target = assembly_path / "target"
@@ -716,7 +750,8 @@ def prepare_model(spec, resources):
     directory = _model_directory(root, raw_target, spec)
     assembly, record = _hold(directory, resources)
     target = _resolved_target(spec, assembly)
-    path = Path(model_tokenizer_file(spec))
+    path = (Path(tokenizer_file_in(assembly / "tokenizer"))
+            if not raw_target.is_dir() else Path(model_tokenizer_file(spec)))
     return PreparedModel(root, assembly, record, path, target)
 
 
@@ -785,12 +820,11 @@ class SplashEngine:
         except FileNotFoundError:
             root = os.getenv("QUAIL_SPLASH_ROOT", "")
         raw_target = splash_model_directory(model)
-        target = _resolved_target(model)
+        assembly = _assembly(model, raw_target)
+        assembly_path = assembly.resolve() if assembly else None
+        target = (_resolved_target(model, assembly_path) if assembly
+                  else raw_target.resolve())
         shards = tuple(str(path) for path in _resolved_shards(target))
-        raw_assembly = _setting("MODEL_DIR", "")
-        assembly_path = (
-            Path(raw_assembly).expanduser().resolve() if raw_assembly else None
-        )
         draft_dir = (
             assembly_path / "draft"
             if assembly_path is not None

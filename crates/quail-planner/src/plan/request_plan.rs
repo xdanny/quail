@@ -1,5 +1,7 @@
 use crate::constants::LABEL_PREFIX;
-use crate::physical::{Node, PhysicalNode, PortRef, ScanAttributes};
+use crate::physical::{
+    Asked, ModelCall, Node, PhysicalNode, PortRef, ScanAttributes, ValueExpression,
+};
 use crate::topology::{input_ports, port};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,9 +14,9 @@ use crate::operators::{Operators, SemanticColumn};
 use crate::plan::graph::has_label;
 use crate::plan::request_order::request_order;
 use crate::plan::results::limit_node;
-use crate::plan::validation::{columns_above_joins, has_score};
+use crate::plan::validation::{has_score, is_score, score_projections};
 use crate::pricing::search::label_calls;
-use crate::prompts::lowering::answer_ids;
+use crate::prompts::lowering::{answer_ids, score_token_parts};
 use crate::prompts::{join_label, prompt_layout, render_join_frame};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +26,8 @@ pub struct RequestSettings {
     pub join_submission: String,
     pub answer_submission: String,
     pub scores_labels: bool,
+    #[serde(default)]
+    pub decodes_labels: bool,
 }
 
 const SPECS: &str = "quail.baselines.nodes";
@@ -76,6 +80,19 @@ pub fn request_plan(
         .first()
         .map(|(_, anchor)| anchor.clone());
     let filters = filter_specs(context, &aliases, found, &order.filter_orders, first_anchor)?;
+    let scores = score_specs(context, found)?;
+    let mut column_tests = Vec::new();
+    for (alias, tests) in &found.column_filters {
+        for test in tests.iter().filter(|test| test.labels.is_none()) {
+            column_tests.push(spec(
+                "RequestColumnTestSpec",
+                json!({
+                    "alias": alias, "position": test.position, "condition": test.condition,
+                    "before_joins": test.before_joins,
+                }),
+            ));
+        }
+    }
     let classifies = classify_specs(context, found, decides)?;
     let joins = join_specs(context, found, &order.join_sequence)?;
     let extracts = answer_specs(context, &found.extracts, "RequestExtractSpec")?;
@@ -98,12 +115,11 @@ pub fn request_plan(
             .map(|(call, _)| call.prompt.as_ref().clone()),
     );
     for (position, _) in &order.join_sequence {
-        prompts.push(
-            asked_call(&found.joins[*position].predicate)
-                .prompt
-                .as_ref()
-                .clone(),
-        );
+        let predicate = &found.joins[*position].predicate;
+        if is_score(predicate) {
+            continue;
+        }
+        prompts.push(asked_call(predicate).prompt.as_ref().clone());
     }
     let (preamble, preamble_text) = request_preamble(context, &prompts)?;
 
@@ -118,7 +134,7 @@ pub fn request_plan(
             "preamble_token_ids": preamble,
             "preamble_text": preamble_text,
             "filters": filters, "joins": joins, "classifies": classifies,
-            "extracts": extracts, "maps": maps,
+            "extracts": extracts, "maps": maps, "scores": scores, "column_tests": column_tests,
         },
     }));
     let (results, root) = result_nodes(found, request_id, &aliases, &joins);
@@ -207,7 +223,10 @@ fn refusal(
     decides: bool,
 ) -> Result<Option<Refusal>, CompileError> {
     let backend = &settings.backend_name;
-    if has_score(found) {
+    let scores = settings.scores_labels && context.model.canvas_tokens == 0 && !decides;
+    let labels =
+        (settings.decodes_labels || settings.scores_labels) && context.model.canvas_tokens == 0;
+    if has_score(found) && !scores {
         return Ok(refuse(
             format!("AI.SCORE runs on the Quail backend only, not {backend}"),
             "score_needs_quail_backend".into(),
@@ -221,14 +240,6 @@ fn refusal(
             "backends",
         ));
     }
-    let tests = || found.column_filters.iter().flat_map(|(_, tests)| tests);
-    if tests().any(|test| test.call.kind == "label" && test.labels.is_none()) {
-        return Ok(refuse(
-            "plain label tests other than IN run on the Quail backend only".into(),
-            "label_test_needs_quail_backend".into(),
-            "backends",
-        ));
-    }
     if found.columns().any(|column| column.precondition.is_some()) {
         return Ok(refuse(
             format!("a preconditioned AI column asks only some rows, which {backend} does not"),
@@ -236,8 +247,8 @@ fn refusal(
             "backends",
         ));
     }
-    let ored = found.filters.iter().flat_map(|(_, predicates)| predicates);
-    if ored.clone().any(|predicate| {
+    let mut ored = found.filters.iter().flat_map(|(_, predicates)| predicates);
+    if ored.any(|predicate| {
         predicate.precondition.is_some()
             || predicate.alternative.is_some()
             || predicate.answer.is_some()
@@ -246,13 +257,6 @@ fn refusal(
         return Ok(refuse(
             format!("an AI filter in an OR runs on the Quail backend only, not {backend}"),
             "or_filter_needs_quail_backend".into(),
-            "backends",
-        ));
-    }
-    if ored.clone().any(|predicate| predicate.negated) {
-        return Ok(refuse(
-            format!("NOT AI.IF runs on the Quail backend only, not {backend}"),
-            "negated_filter_needs_quail_backend".into(),
             "backends",
         ));
     }
@@ -266,7 +270,7 @@ fn refusal(
         }
         let kind = function[3..].to_lowercase();
         let mut refusal = extraction_refusal(context, function)?;
-        if refusal.is_none() && !(settings.scores_labels && context.model.canvas_tokens == 0) {
+        if refusal.is_none() && !labels {
             refusal = refuse(
                 format!(
                     "{function} on {backend} decodes each answer as text, which its engine \
@@ -277,26 +281,18 @@ fn refusal(
                 "backends",
             );
         }
-        if refusal.is_none() && tests().any(|test| test.call.kind == kind) {
-            refusal = refuse(
-                format!(
-                    "a filter on an {function} answer runs on the Quail backend only, not \
-                     {backend}"
-                ),
-                format!("{kind}_filter_needs_quail_backend"),
-                "backends",
-            );
-        }
         if refusal.is_some() {
             return Ok(refusal);
         }
     }
-    if found.projection.columns.iter().any(|column| match column {
-        crate::physical::Projected::Expression(expression) => {
-            aliased_call(expression, &[]).is_some_and(|call| call.probabilities)
-        }
-        _ => false,
-    }) {
+    if !scores
+        && found.projection.columns.iter().any(|column| match column {
+            crate::physical::Projected::Expression(expression) => {
+                aliased_call(expression, &[]).is_some_and(|call| call.probabilities)
+            }
+            _ => false,
+        })
+    {
         return Ok(refuse(
             format!(
                 "AI.CLASSIFY on {backend} decodes the label as text and has no probability for \
@@ -306,8 +302,7 @@ fn refusal(
             "backends",
         ));
     }
-    let scores_labels = settings.scores_labels && context.model.canvas_tokens == 0;
-    if has_label(found) && !(scores_labels || decides) {
+    if has_label(found) && !(labels || decides) {
         return Ok(refuse(
             format!(
                 "AI.CLASSIFY on {backend} decodes each answer as text, which its engine does not \
@@ -316,16 +311,6 @@ fn refusal(
             ),
             "classify_needs_quail_backend".into(),
             "backends",
-        ));
-    }
-    if columns_above_joins(found)
-        .iter()
-        .any(|(_, kind)| kind == "label")
-    {
-        return Ok(refuse(
-            format!("{backend} runs single-document classification before joins"),
-            "classify_placement_not_supported".into(),
-            "placements",
         ));
     }
     Ok(None)
@@ -372,9 +357,85 @@ fn filter_specs(
             "RequestFilterSpec",
             json!({
                 "alias": alias, "written_positions": positions,
+                "negated": positions.iter().map(|&index| predicates[index].negated).collect::<Vec<_>>(),
                 "question_token_ids": questions, "question_texts": texts,
             }),
         ));
+    }
+    Ok(specs)
+}
+
+fn pair_position(found: &Operators, aliases: &[String]) -> Option<usize> {
+    found
+        .joins
+        .iter()
+        .position(|join| {
+            let read = call_aliases(asked_call(&join.predicate));
+            read.len() == 2 && aliases.iter().all(|alias| read.contains(alias))
+        })
+        .or_else(|| found.key_join_position(aliases))
+}
+
+fn score_specs(context: &PlanningContext, found: &Operators) -> Result<Vec<Value>, CompileError> {
+    let mut specs = Vec::new();
+    let mut add = |call: &ModelCall,
+                   output: &str,
+                   above: bool,
+                   position: Option<usize>,
+                   condition: Option<&ValueExpression>|
+     -> Result<(), CompileError> {
+        let aliases = call_aliases(call);
+        let parts = score_token_parts(&call.prompt, &context.prompt_model(), context.tokenizer)?;
+        let (head, middle, tail) = match parts.as_slice() {
+            [head, tail] => (head, &[][..], tail),
+            [head, middle, tail] => (head, middle.as_slice(), tail),
+            _ => return Err(CompileError::new("AI.SCORE needs one document or one pair")),
+        };
+        specs.push(spec(
+            "RequestScoreSpec",
+            json!({
+                "alias": aliases[0], "partner": aliases.get(1), "output": output,
+                "preamble_token_ids": head, "middle_token_ids": middle, "tail_token_ids": tail,
+                "above_joins": above, "join_written_position": position, "condition": condition,
+            }),
+        ));
+        Ok(())
+    };
+    for column in &found.scores {
+        if call_aliases(&column.call).len() == 1 {
+            add(&column.call, &column.name, column.above_joins, None, None)?;
+        }
+    }
+    let mut pairs = score_projections(found);
+    for column in &found.scores {
+        if !pairs
+            .iter()
+            .any(|(_, call)| call.prompt == column.call.prompt)
+        {
+            pairs.push((column.name.clone(), column.call.clone()));
+        }
+    }
+    for (position, join) in found.joins.iter().enumerate() {
+        if let Asked::Compare(test) = &join.predicate {
+            let output = pairs
+                .iter()
+                .position(|(_, call)| call.prompt == test.call.prompt)
+                .map(|index| pairs.remove(index).0)
+                .unwrap_or_else(|| format!("__score_join_{position}"));
+            let mut condition = test.test.clone();
+            if let ValueExpression::Value(expression) = &mut condition {
+                for column in &mut expression.columns {
+                    column.column = output.clone();
+                }
+            }
+            add(&test.call, &output, false, Some(position), Some(&condition))?;
+        }
+    }
+    for (output, call) in pairs {
+        let aliases = call_aliases(&call);
+        if aliases.len() == 2 {
+            add(&call, &output, true, pair_position(found, &aliases), None)?;
+        }
     }
     Ok(specs)
 }
@@ -400,31 +461,17 @@ fn classify_specs(
                     .map(|(_, label, frame)| (label.clone(), frame.clone()))
                     .unwrap_or_default()
             };
-            let mut wanted = call_aliases_found.clone();
-            wanted.sort();
-            let position = found.joins.iter().position(|join| {
-                let mut found = call_aliases(asked_call(&join.predicate));
-                found.sort();
-                found == wanted
-            });
-            let Some(position) = position else {
-                return Err(CompileError::new(format!(
-                    "the classification of {} x {} pairs needs a join of the two",
-                    py_repr(&alias),
-                    py_repr(&partner)
-                )));
-            };
+            let position = pair_position(found, &call_aliases_found);
             pair = json!({
                 "partner": partner,
                 "join_layout_token_ids": [part(&alias).1, part(&partner).0],
                 "join_written_position": position,
             });
         }
-        let name = found
+        let column = found
             .classifies
             .iter()
             .find(|column| column.call == call)
-            .map(|column| column.name.clone())
             .ok_or_else(|| CompileError::new("a classification has no SemanticClassify"))?;
         let labels: Vec<String> = call
             .labels
@@ -445,7 +492,7 @@ fn classify_specs(
             .iter()
             .filter(|(found, _)| *found == alias)
             .flat_map(|(_, tests)| tests)
-            .filter(|test| test.call == call)
+            .filter(|test| test.call == call && test.labels.is_some())
             .map(|test| json!([test.position, test.labels]))
             .collect();
         let option_offsets = if decides {
@@ -464,7 +511,8 @@ fn classify_specs(
             Vec::new()
         };
         let mut fields = json!({
-            "alias": alias, "output": name, "tail_token_ids": lowered.tail_token_ids,
+            "alias": alias, "output": column.name, "tail_token_ids": lowered.tail_token_ids,
+            "above_joins": column.above_joins, "probabilities": call.probabilities,
             "labels": labels, "label_token_ids": label_token_ids, "tests": tests,
             "option_offsets": option_offsets,
         });
@@ -484,7 +532,21 @@ fn join_specs(
     let mut specs = Vec::new();
     for (position, anchor) in sequence {
         let join = &found.joins[*position];
-        let lowered = context.lowered(&asked_call(&join.predicate).prompt)?;
+        let call = asked_call(&join.predicate);
+        if is_score(&join.predicate) {
+            specs.push(spec(
+                "RequestJoinSpec",
+                json!({
+                    "written_position": position, "aliases": call_aliases(call),
+                    "outer_aliases": join.outer_aliases, "anchor": anchor,
+                    "semantics": join.semantics, "selectivity": join.selectivity,
+                    "label_token_ids": [], "frame_token_ids": [], "tail_token_ids": [],
+                    "label_texts": [], "frame_texts": [], "tail_text": call.prompt.template,
+                }),
+            ));
+            continue;
+        }
+        let lowered = context.lowered(&call.prompt)?;
         let prompt = &lowered.prompt;
         let aliases: Vec<String> = prompt.args.iter().map(argument_alias).collect();
         if lowered.label_token_ids.len() != aliases.len() || lowered.tail_token_ids.is_empty() {

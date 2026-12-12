@@ -13,13 +13,14 @@ from quail.backends.request.scheduling import (
     native_counts,
     num_prompt_tokens,
 )
+from quail.common.expressions import PROBABILITIES_SUFFIX
 from quail.common.pairs import (
     allowed_members,
     members_by_partner,
     pair_partner,
     partner_map,
 )
-from quail.execution.labels import match_label
+from quail.execution.labels import match_label, probability_column
 from quail.execution.result import (
     answer_table,
     filter_answer_table,
@@ -39,7 +40,7 @@ def text_value(values, index: int) -> str:
     return value.as_py() if hasattr(value, "as_py") else str(value)
 
 def operator_at_a_time_filter(client, sampling_params, bodies, questions,
-                               read_answer, *, body_texts=None,
+                               read_answer, *, negated=(), body_texts=None,
                                question_texts=None):
     active = list(range(len(bodies)))
     bits = {}
@@ -69,7 +70,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
                        if prompts else [])
         next_active = []
         for document, output in zip(evaluated, outputs):
-            answer = bool(read_answer(output))
+            answer = bool(read_answer(output)) != bool(negated and negated[stage_index])
             bits[(document, stage_index)] = answer
             requests += 1
             prompt_tokens += num_prompt_tokens(output)
@@ -97,7 +98,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
 
 
 def pipelined_filter(client, sampling_params, bodies, questions, read_answer,
-                      tag, *, body_texts=None, question_texts=None):
+                      tag, *, negated=(), body_texts=None, question_texts=None):
     if not bodies:
         return {
             "wall_s": 0.0,
@@ -116,6 +117,7 @@ def pipelined_filter(client, sampling_params, bodies, questions, read_answer,
         [list(question) for question in questions],
         read_answer,
         tag=tag,
+        negated=negated,
         body_texts=body_texts,
         question_texts=question_texts,
     )
@@ -217,9 +219,14 @@ def classify_documents(client, spec, bodies) -> dict:
     }
 
 
-def classification_rows(spec, columns, predictions) -> Rows:
+def classification_rows(spec, columns, result) -> Rows:
     """Build classified rows and remove rows without a matching label."""
-    rows = Rows(columns, pa.table({spec.output: pa.array(predictions, pa.string())}))
+    labels = pa.array(result["labels"], pa.string())
+    rows = Rows(columns, pa.table({spec.output: labels}))
+    if spec.probabilities:
+        rows = rows.with_column(
+            spec.output + PROBABILITIES_SUFFIX,
+            probability_column(spec.labels, result["probabilities"]))
     return rows.filter(rows.column(spec.output).is_valid())
 
 

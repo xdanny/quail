@@ -109,7 +109,8 @@ def filter_document_cap(
 class _FilterSequence:
     """Answers, survivors, and counters for one filter sequence."""
 
-    def __init__(self, body_ids, question_ids, read_answer):
+    def __init__(self, body_ids, question_ids, read_answer, negated):
+        self.negated = negated or [False] * len(question_ids)
         self.body_ids = body_ids
         self.question_ids = question_ids
         self.read_answer = read_answer
@@ -124,7 +125,7 @@ class _FilterSequence:
         self.requests += 1
         self.prompt_tokens += len(output.prompt_token_ids)
         self.cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
-        answer = self.read_answer(output)
+        answer = bool(self.read_answer(output)) != self.negated[stage]
         self.bits[(document, stage + 1)] = answer
         if answer and stage + 1 < len(self.question_ids):
             return True
@@ -162,6 +163,7 @@ def run_filter_sequence(
     *,
     tag="q",
     read_answer,
+    negated=(),
     block_size=1,
     max_num_seqs=None,
     body_texts=None,
@@ -178,7 +180,7 @@ def run_filter_sequence(
         body_ids, question_ids, budget_tokens,
         block_size=block_size, max_num_seqs=max_num_seqs,
     )
-    sequence = _FilterSequence(body_ids, question_ids, read_answer)
+    sequence = _FilterSequence(body_ids, question_ids, read_answer, negated)
     inflight = {}
 
     def submit(document, stage):
@@ -339,6 +341,7 @@ async def run_filter_sequence_async(
     budget_tokens,
     *,
     read_answer,
+    negated=(),
     block_size=1,
     max_num_seqs=None,
 ):
@@ -347,7 +350,7 @@ async def run_filter_sequence_async(
         body_ids, question_ids, budget_tokens,
         block_size=block_size, max_num_seqs=max_num_seqs,
     )
-    sequence = _FilterSequence(body_ids, question_ids, read_answer)
+    sequence = _FilterSequence(body_ids, question_ids, read_answer, negated)
     documents = iter(range(len(body_ids)))
 
     async def worker():

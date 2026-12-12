@@ -10,7 +10,6 @@ from quail.backends.quail.executor.model_operator import (
 )
 from quail.backends.quail.reranker import (
     classify_outputs,
-    probability_column,
     score_rows,
     scored_batch,
 )
@@ -19,6 +18,7 @@ from quail.common.pairs import RowGroups
 from quail.common.selection import document_positions
 from quail.execution.finished import finished_rows, finished_table
 from quail.execution.ids import id_positions
+from quail.execution.labels import probability_column
 from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.execution.rows import rows_of
 from quail.physical import ValueType

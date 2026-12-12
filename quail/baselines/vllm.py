@@ -268,7 +268,7 @@ class VLLMClient:
         self.llm = None
 
     def run_filter_sequence(self, sampling_params, body_ids, question_ids,
-                         read_answer, *, tag="q", body_texts=None,
+                         read_answer, *, tag="q", negated=(), body_texts=None,
                          question_texts=None):
         """Pipeline filter stages through the engine's step loop."""
         return run_filter_sequence(
@@ -278,7 +278,7 @@ class VLLMClient:
             question_ids,
             self.capacity["kv_cache_size_tokens"],
             tag=tag,
-            read_answer=read_answer,
+            read_answer=read_answer, negated=negated,
             block_size=self.capacity["block_size"],
             max_num_seqs=self.capacity["max_num_seqs"],
             body_texts=body_texts,
@@ -316,7 +316,7 @@ class VLLMEngine:
     label = "vLLM"
     reads_document_text = True
     runtime_package = "vllm==0.29.0"
-    scores_labels = True
+    decodes_labels = True
     reads_logprobs = True
     roles = frozenset({"generative", "decision"})
 

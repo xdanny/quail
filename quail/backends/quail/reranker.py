@@ -7,27 +7,6 @@ from quail.execution.rows import Rows
 from quail.physical import ClassifySpec
 
 
-def probability_column(labels, probabilities) -> pa.MapArray:
-    """Build an Arrow map column of label probabilities.
-
-    Args:
-        labels: Labels in probability-column order.
-        probabilities: Array with shape (documents, labels).
-
-    Returns:
-        A MapArray from label to probability for each document. A row with
-        a NaN probability is null: its document has no answer.
-    """
-    probabilities = np.asarray(probabilities, dtype=np.float64).reshape(
-        -1, len(labels))
-    count, width = probabilities.shape
-    return pa.MapArray.from_arrays(
-        pa.array(np.arange(0, count * width + 1, width), pa.int32()),
-        pa.array(np.tile(np.asarray(labels, dtype=object), count), pa.string()),
-        pa.array(np.nan_to_num(probabilities).ravel(), pa.float64()),
-        mask=pa.array(np.isnan(probabilities).any(axis=1)))
-
-
 def score_rows(rows, aliases, name, scores, value_type=None) -> Rows:
     """The rows a score or classification returns: the ids and one value column."""
     return Rows({alias: rows[:, index] for index, alias in enumerate(aliases)},

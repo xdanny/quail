@@ -61,7 +61,8 @@ def request_context(backend, registry, envelope, settings, documents, texts, col
             model=model,
             device=registry.device(envelope["device"]),
             query_settings={**envelope["settings"], **settings, "client": client,
-                            "documents": documents, "document_texts": texts},
+                            "documents": documents, "document_texts": texts,
+                            "column_tables": columns},
         ))
         with closing(RegionImages(documents, columns, model)) as images:
             if images:
@@ -197,6 +198,7 @@ class RequestBackend:
             "join_submission": self.join_submission,
             "answer_submission": self.answer_submission,
             "scores_labels": getattr(self.engine, "scores_labels", False),
+            "decodes_labels": getattr(self.engine, "decodes_labels", False),
         }
 
     def start(self, context):

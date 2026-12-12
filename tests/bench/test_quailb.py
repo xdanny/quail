@@ -8,7 +8,10 @@ from helpers.sessions import TOKENIZER
 import quail
 from bench.quailb import (
     _submission_to_answer_s,
+    build_query,
+    prompt_pieces,
     queries,
+    query_specs,
     register_tables,
 )
 from quail.api.config import EngineConfig
@@ -33,8 +36,6 @@ def test_all_queries_compile_and_plan_and_answer_timing_adds_common_work(tmp_pat
                 "FEV-11", "LEP-6", "AGENT-3", "AGENT-4", "AGENT-5",
                 "SUPPORT-3", "WRENCH-3"}
     extract = {f"CUAD-{i}" for i in (1, 2, 3, 4, 7, 8, 9, 10)}
-    # relational steps after the AI operators; the request backends
-    # refuse the ones with ORDER BY, DISTINCT, OFFSET, or GROUP BY
     relational = {
         *(f"REL-AGENT-{i}" for i in range(1, 8)),
         "SUPPORT-1", "SUPPORT-4", "SUPPORT-6", "RUNS-2", "RUNS-4",
@@ -59,6 +60,8 @@ def test_all_queries_compile_and_plan_and_answer_timing_adds_common_work(tmp_pat
             # every backend lists every query
             assert set(qdefs) == expected | classify | extract | relational, (
                 backend)
+            if backend == "splash":
+                assert len(qdefs) == 87
             for qid, (_, build) in qdefs.items():
                 case = f"{backend} {qid}"
                 query = build()
@@ -72,6 +75,13 @@ def test_all_queries_compile_and_plan_and_answer_timing_adds_common_work(tmp_pat
                 plan = query.plan()
                 plans = plan if isinstance(plan, tuple) else (plan,)
                 refusals = [item for item in plans if isinstance(item, Refusal)]
+                if backend == "splash":
+                    assert not refusals, f"{case} refused: {refusals}"
+                    if qid in ("SALES-5", "REL-AGENT-4", "REL-AGENT-7", "WRENCH-2"):
+                        info = query_specs()[qid].info
+                        pieces = prompt_pieces(query, info, {})
+                        assert [item["id"] for item in pieces["scores"]] == [
+                            score.id for score in info.scores]
                 if backend != "quail" and qid in relational and refusals:
                     # refused for its AI functions; DataFusion runs the
                     # relational operators above the region on any backend
@@ -105,3 +115,19 @@ def test_all_queries_compile_and_plan_and_answer_timing_adds_common_work(tmp_pat
         assert _submission_to_answer_s(
             backend, report, frontend_s=1.0, answer_prepare_s=0.75
         ) == 15.0
+
+
+def test_splash_plans_every_milestone_query(tmp_path):
+    standin_sets(tmp_path)
+    specs = query_specs(include_privacy=True, include_draft=True)
+    config = EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb")
+    with quail.Session(config, tokenizer=TOKENIZER) as session:
+        register_tables(session, tmp_path)
+        for qid in (
+            "IMDB-1", "IMDB-2", "IMDB-4", "IMDB-11", "IMDB-15", "IMDB-24",
+            "FEV-9", "AGENT-5", "CUAD-1", "CUAD-4", "CUAD-10", "CUAD-11",
+            "CUAD-15", "CUAD-20", "SALES-5", "SALES-6", "SALES-7", "SALES-8",
+        ):
+            plan = build_query(session, specs[qid]).plan()
+            plans = plan if isinstance(plan, tuple) else (plan,)
+            assert plans and not any(isinstance(item, Refusal) for item in plans), qid

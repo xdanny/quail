@@ -409,14 +409,18 @@ def prompt_pieces(query, info: PlanInfo, anchors) -> dict | None:
         pieces["classifies"].append({"id": operator.id, **piece})
     # the planner lays a score out as the AI.IF prompt of its document,
     # so its head is the preamble and its tail follows the document
-    scored = {node.spec.name: node for node in query.plan().nodes
-              if isinstance(node, AiScore) and not isinstance(node, AiClassify)}
+    scored = {}
+    for node in query.plan().nodes:
+        if isinstance(node, AiScore) and not isinstance(node, AiClassify):
+            scored[node.spec.name] = node.spec.prompt_token_parts
+        elif isinstance(node, RequestExecution):
+            scored.update({spec.output: (spec.preamble_token_ids, spec.tail_token_ids)
+                           for spec in node.scores})
     for operator in info.scores:
-        node = scored[answer_name(
+        head, tail = scored[answer_name(
             operator.output, (operator.relation,),
             {found.output for found in info.scores},
             {name: (operator.relation,) for name in scored})]
-        head, tail = node.spec.prompt_token_parts
         if not pieces["preamble"]:
             pieces["preamble"] = list(head)
         elif list(head) != pieces["preamble"]:

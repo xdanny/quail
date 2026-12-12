@@ -130,7 +130,7 @@ pub fn request_order(
             *expected.entry(alias.clone()).or_default() *= effective_selectivity(test.selectivity);
         }
     }
-    let specs = join_specs(&found.joins, &context.pair_fractions, 0, context, 0)?;
+    let specs = join_specs(&found.joins, &context.pair_fractions, 0, context, chunk)?;
     let empty_resident = BTreeSet::new();
     let empty_work = Work::default();
     let searched = search_joins(
