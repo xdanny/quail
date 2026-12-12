@@ -257,7 +257,7 @@ def main():
                         keep = planted["filters"][row]
                     if isinstance(keep, float):
                         temperature = MODELS["qwen4-35b-oq6e-mtp"].answer_temperature
-                        margin = (-30.0 if keep <= 0 else 30.0 if keep >= 1
+                        margin = (-110.0 if keep <= 0 else 110.0 if keep >= 1
                                   else math.log(keep / (1.0 - keep)))
                         logits = [temperature * margin if token in true_tokens else 0.0
                                   for token in options]

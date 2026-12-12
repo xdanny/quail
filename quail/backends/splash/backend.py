@@ -37,7 +37,7 @@ from quail.backends.splash.constraints import (
     DocumentCopyMaskProvider,
     LabelTrieMaskProvider,
 )
-from quail.specs import SupportResult
+from quail.specs import MODELS, SupportResult
 from quail.specs.files import (
     model_tokenizer_file,
     splash_draft_directory,
@@ -733,13 +733,26 @@ def _checkpoint_key(target: Path, fallback: Path) -> str:
 
 
 def busy_checkpoint(spec, assembly=None):
-    """Check the selected weight shards before starting another Metal engine."""
+    """Check active Splash weight shards before starting another Metal engine."""
     if sys.platform != "darwin" or not shutil.which("lsof"):
         return None
-    shards = _resolved_shards(_resolved_target(spec, assembly))
-    if shards and subprocess.run(["lsof", "-t", *shards], capture_output=True).stdout:
-        return (f"Another process has {spec.name} open. Unload the model "
-                "before starting another engine or connect to its Quail Server.")
+    candidates = [(spec, assembly)]
+    if "QUAIL_SPLASH_ORACLE" not in os.environ:
+        candidates.extend(
+            (other, None)
+            for other in MODELS.values()
+            if other.splash_kv_formats and other.name != spec.name
+        )
+    for candidate, chosen in candidates:
+        shards = _resolved_shards(_resolved_target(candidate, chosen))
+        if (
+            shards
+            and subprocess.run(["lsof", "-t", *shards], capture_output=True).stdout
+        ):
+            return (
+                f"Another process has {candidate.name} open. Unload the model "
+                "before starting another engine or connect to its Quail Server."
+            )
     return None
 
 
@@ -761,14 +774,15 @@ def _lock_checkpoint(spec, model, owned):
     directory = Path(_setting("LOCK_DIR", "~/.cache/quail/locks")).expanduser()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = _checkpoint_key(model.target, model.assembly)
-    lock = owned.enter_context((directory / f"{key}.lock").open("a+b"))
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as error:
-        raise RuntimeError(
-            f"Another Quail process has {spec.name} open. "
-            "Close it or connect to its Quail Server."
-        ) from error
+    for lock_name in ("splash-engine", key):
+        lock = owned.enter_context((directory / f"{lock_name}.lock").open("a+b"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(
+                f"Another Quail process has {spec.name} or another Splash model open. "
+                "Close it or connect to its Quail Server."
+            ) from error
 
 
 def _stop_tokens(model):
@@ -885,7 +899,7 @@ class SplashEngine:
             stderr_tail = deque(maxlen=64)
             runtime = native.MultiplexedRuntime(
                 command,
-                pending_limit=limit,
+                pending_limit=max(64, 4 * limit),
                 process_factory=partial(
                     _spawn, command, model.record, children, stderr_tail
                 ),

@@ -56,7 +56,7 @@ tools/bench --check
 
 The launcher uses `uv.lock` to create or update `.venv-splash` with Python 3.12. The first build needs `rustup` and Xcode Command Line Tools. The check imports the Splash protocol, validates the tokenizer and prepares the local assembly without starting inference. The first check can report a missing tokenizer. Download the matching files below and repeat the check.
 
-Keep checkpoints under `~/.quail/models/<name>` and drafts under `~/.quail/drafts/<draft>`. Pass `--models-dir /path/to/models` to use another directory. Quail looks for a sibling `drafts` directory. Quail also checks `~/.quail/drafts/`.
+Keep checkpoints under `~/.quail/models/<name>` and drafts under `~/.quail/drafts/<draft>`, or use an assembly already prepared in Splash's macOS models directory (`~/Library/Application Support/Splash/models/.resolved`). Pass `--models-dir /path/to/models` to use another directory. Quail looks for a sibling `drafts` directory and also checks `~/.quail/drafts/`.
 
 ### Qwen4-35B-A3B
 
@@ -129,6 +129,8 @@ queries = [
        FROM tickets t""",
     """SELECT t.id, AI.MAP(t.body, 'Summarize the request.', 24) AS summary
        FROM tickets t""",
+    """SELECT t.id, AI.SCORE(PROMPT('Does the customer want a refund? {0}', t.body)) AS score
+       FROM tickets t""",
     """SELECT t.id AS ticket, p.id AS policy FROM tickets t
        JOIN policies p ON AI.IF(PROMPT(
            'Does the policy apply to the ticket? Ticket: {0} Policy: {1}',
@@ -141,7 +143,7 @@ with quail.Session.connect() as session:
         print(session.sql(sql).collect().to_pylist())
 ```
 
-Native Splash supports all five operations and `AI.EXTRACT_SPAN`. Replace `AI.EXTRACT` with `AI.EXTRACT_SPAN` to get start and exclusive end character positions for each copied field. Qualify the document column (`t.body`) in extraction calls. Splash refuses `AI.SCORE` and `AI.SAE_FEATURES` during planning.
+Native Splash supports all six operations and `AI.EXTRACT_SPAN`. Replace `AI.EXTRACT` with `AI.EXTRACT_SPAN` to get start and exclusive end character positions for each copied field. Qualify the document column (`t.body`) in extraction calls. Splash refuses `AI.SAE_FEATURES`, `CASE WHEN` preconditions on AI columns, and `OR` predicates combining `AI.IF` during planning.
 
 Limit the input **before** asking the model to scan a large table. An outer `LIMIT` after an AI filter can still require testing many rows to find enough matches.
 
@@ -160,7 +162,7 @@ WHERE AI.IF(PROMPT('Does the customer want a refund? {0}', s.body))
 
 ## Run SQL in Python
 
-Stop Quail Server before opening the same checkpoint in another process. Use `.venv-splash/bin/python` for local SQL. The device selects Splash automatically. Change the model and device to use the same SQL on CUDA.
+Stop Quail Server or any other Splash model before starting local SQL in another process. Use `.venv-splash/bin/python` for local SQL. The device selects Splash automatically. Change the model and device to use the same SQL on CUDA.
 
 ```python
 import quail
@@ -180,7 +182,7 @@ tools/bench --rows 24
 tools/bench splash --rows 24 --lanes 8 --kv auto
 ```
 
-The check warns when `lsof` detects another process holding the checkpoint shards. The server and local benchmark refuse to load a second copy. Check other models and available memory separately.
+The check warns when `lsof` detects another process holding any registered Splash checkpoint's shards. Quail Server and the local benchmark acquire a host-wide Splash lock and refuse to load a second Splash model (such as `inkling-2-mini-native` alongside `qwen4-35b-oq6e-mtp`) while weights remain open.
 
 `--plan-only` explains both queries without inference. The benchmark prints warmup and measurement times separately. Compare the measurement lines and check filter disagreements and cached tokens.
 
@@ -212,7 +214,7 @@ Quail pairs local weights and draft with `install.local --draft-model` when a dr
 
 Splash shares KV across requests in a model region. Quail assigns a fresh 128-bit `cache_salt` to each region by default. Later queries reuse the loaded model and start with isolated KV. Set `QUAIL_SPLASH_ISOLATE_QUERIES=0` to share KV across regions and clients. Keep the default for comparisons.
 
-- **Booleans and short labels.** `score_tokens` requests candidate logits for `AI.IF` and `JOIN ... ON AI.IF` with `logical_max_output_tokens=0`. Splash returns `option_logits` without decoding or retrying. `AI.CLASSIFY` uses the same path if every bare and leading-space label fits in one token and there are at most 255 distinct token IDs. A single label needs no request.
+- **Booleans, scores and short labels.** `score_tokens` requests candidate logits for `AI.IF`, `AI.SCORE`, and `JOIN ... ON AI.IF` with `logical_max_output_tokens=0`. Splash returns `option_logits` without decoding or retrying, and `AI.SCORE` applies the same temperature-scaled sigmoid over `TRUE` and `FALSE` logits as CUDA `QuailBackend`. `AI.CLASSIFY` uses the same path if every bare and leading-space label fits in one token and there are at most 255 distinct token IDs. A single label needs no request.
 - **Long labels and copied spans.** `LabelTrieMaskProvider` admits bare and spaced labels and both Qwen4 stop IDs (`248046`, `248044`). `DocumentCopyMaskProvider` admits contiguous document text. It matches normalized whitespace in UTF-8 bytes and maps back to original character offsets. Both send a `TOKEN_MASK` for each branch of the DFlash2 verification tree and force singleton continuations. Splash's constrained stop choice can yield a different span from CUDA's unrestricted top-1 stop heuristic.
 - **Document reuse.** Quail sets `head_tokens = len(body)` before the question so later requests can reuse the saved Gated DeltaNet (GDN) state. Periodic checkpoints alone miss typical 400–700-token trace windows because `--cache-history-spacing` has a 4,096-token floor.
 - **Concurrent requests.** The M5 Pro profile requests eight lanes. Splash can advertise fewer. Quail admits sibling fields when the first field emits a token, or when the request finishes for scoring. All requests become eligible immediately when you disable document checkpoints.

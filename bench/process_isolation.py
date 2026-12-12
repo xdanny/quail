@@ -145,11 +145,13 @@ def _child_main(connection, arguments: dict) -> None:
         connection.close()
 
 
-def _process_group_exists(process_group: int) -> bool:
+def _process_group_exists(process_group: int, *, exited: bool = False) -> bool:
     try:
         os.killpg(process_group, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return not exited
     return True
 
 
@@ -171,26 +173,39 @@ def _stop_process_group(process, *, device="h100-sxm", model=None) -> dict:
     """Stop one backend process group and wait for GPU memory release."""
     from quail.specs import DEVICES, MODELS
 
+    process.join(timeout=1.0)
     process_group = process.pid
     signal_name = "SIGTERM"
     try:
         os.killpg(process_group, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        if process.exitcode is None:
+            raise
     deadline = time.monotonic() + 5.0
-    while _process_group_exists(process_group) and time.monotonic() < deadline:
-        time.sleep(0.1)
-    if _process_group_exists(process_group):
+    while (
+        _process_group_exists(process_group, exited=process.exitcode is not None)
+        and time.monotonic() < deadline
+    ):
+        process.join(timeout=0.1)
+    if _process_group_exists(process_group, exited=process.exitcode is not None):
         signal_name = "SIGKILL"
-        os.killpg(process_group, signal.SIGKILL)
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if process.exitcode is None:
+                raise
         deadline = time.monotonic() + 10.0
         while (
-            _process_group_exists(process_group)
+            _process_group_exists(process_group, exited=process.exitcode is not None)
             and time.monotonic() < deadline
         ):
-            time.sleep(0.1)
+            process.join(timeout=0.1)
     process.join(timeout=1.0)
-    if _process_group_exists(process_group):
+    if _process_group_exists(process_group, exited=process.exitcode is not None):
         raise RuntimeError(
             f"backend process group {process_group} did not exit"
         )

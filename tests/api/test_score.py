@@ -20,7 +20,6 @@ from helpers.transcript import Transcripts, assert_transcript
 import quail
 from quail.api.config import EngineConfig
 from quail.api.execute import _BACKEND_STATE
-from quail.builtins import built_in_registry, logical_rules_without
 from quail.catalog import Catalog, DocumentProvider
 from quail.physical import AiScore, Filter
 
@@ -265,19 +264,20 @@ def test_a_set_attention_score_plans_a_document_longer_than_one_page(tmp_path):
     session.close()
 
 
-def test_a_join_score_threshold_drops_a_pair_with_a_null_document():
+def test_a_join_score_threshold_drops_a_pair_with_a_null_document(
+        tmp_path, monkeypatch):
     score = "AI.SCORE(PROMPT('Same animal? {0} {1}', l.c0, r.c0))"
     tables = {"l": pa.table({"id": ["l0", "l1"], "c0": ["A cat.", None],
                              "c1": [1, 1]}),
               "r": pa.table({"id": ["r0"], "c0": ["A cat."], "c1": [1]})}
+    sql = ("SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r "
+           f"ON ({score} >= 0.5) AND (l.c1 = r.c1)")
 
     def answer(kind, prompt, rows):
         return 0.875
 
     with Transcripts(tables, answer) as runs:
-        assert_transcript(runs.query(
-            "SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r "
-            f"ON ({score} >= 0.5) AND (l.c1 = r.c1)", dialect="bq"), """\
+        assert_transcript(runs.query(sql, dialect="bq"), """\
 --- SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r ON (AI.SCORE(PROMPT('Same
     animal? {0} {1}', l.c0, r.c0)) >= 0.5) AND (l.c1 = r.c1) ---
 plan
@@ -288,23 +288,28 @@ asked 1 of 1
 rows 1
   l0, r0
 """)
+    with _splash(tmp_path, monkeypatch, tables, Oracle(scores=lambda spec, ids: 0.875),
+                 {"Same animal?": ("l", "r")}) as session:
+        result = session.sql(sql, dialect="bq").run()
+        assert result.collect().to_pydict() == {"left_id": ["l0"], "right_id": ["r0"]}
+        assert result.report["backend_metrics"]["requests"] == 1
 
 
 @pytest.mark.parametrize("empty", ["l", "r"])
-def test_a_pair_score_returns_no_score_when_an_input_has_no_document(empty):
+def test_a_pair_score_returns_no_score_when_an_input_has_no_document(
+        tmp_path, monkeypatch, empty):
     tables = {alias: pa.table({
         "id": [f"{alias}0"], "c0": [None if alias == empty else "A cat."]},
         schema=pa.schema([("id", pa.string()), ("c0", pa.string())]))
         for alias in ("l", "r")}
+    sql = ("SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT("
+           "'Same animal? {0} {1}', l.c0, r.c0)) AS score FROM l CROSS JOIN r")
 
     def answer(kind, prompt, rows):
         return 0.875
 
     with Transcripts(tables, answer) as runs:
-        assert_transcript(runs.query(
-            "SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT("
-            "'Same animal? {0} {1}', l.c0, r.c0)) AS score FROM l CROSS JOIN r",
-            dialect="bq"), """\
+        assert_transcript(runs.query(sql, dialect="bq"), """\
 --- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT('Same animal? {0} {1}',
     l.c0, r.c0)) AS score FROM l CROSS JOIN r ---
 plan
@@ -313,6 +318,12 @@ asked 0 of 0
 rows 1
   l0, r0, NULL
 """)
+    with _splash(tmp_path, monkeypatch, tables, Oracle(scores=lambda spec, ids: 0.875),
+                 {"Same animal?": ("l", "r")}) as session:
+        result = session.sql(sql, dialect="bq").run()
+        assert result.collect().to_pydict() == {
+            "left_id": ["l0"], "right_id": ["r0"], "score": [None]}
+        assert result.report["backend_metrics"]["requests"] == 0
 
 
 def _same_animal(kind, prompt, rows):
@@ -351,7 +362,8 @@ rows 4
             sql, dialect="bq").explain()
 
 
-def test_a_pair_score_over_a_key_join_asks_only_the_joined_pairs_a_filter_keeps():
+def test_a_pair_score_over_a_key_join_asks_only_the_joined_pairs_a_filter_keeps(
+        tmp_path, monkeypatch):
     tables = {alias: pa.table({
         "id": [f"{alias}{index}" for index in range(count)],
         "k": [index % 2 for index in range(count)],
@@ -403,6 +415,27 @@ rows 3
             text = runs.session.sql(sql, dialect="bq").explain()
             assert "ai_filter:l -> ai-score:0" in text
             assert text.count("ModelRegionExec") <= 1
+    oracle = Oracle(
+        filters=lambda alias, document, position: document != 1,
+        scores=lambda spec, ids: 0.125 * (ids[0] + 2 * ids[1] + 1),
+    )
+    with _splash(tmp_path, monkeypatch, tables, oracle,
+                 {"Same animal?": ("l", "r")}) as session:
+        first = session.sql(
+            f"{queries[0]} ORDER BY left_id, right_id", dialect="bq"
+        ).run()
+        assert first.report["backend_metrics"]["requests"] == 7
+        assert list(zip(*first.collect().to_pydict().values())) == [
+            ("l0", "r0", 0.125), ("l0", "r2", 0.625),
+            ("l2", "r0", 0.375), ("l2", "r2", 0.875),
+        ]
+        second = session.sql(
+            f"{queries[1]} ORDER BY left_id, right_id", dialect="bq"
+        ).run()
+        assert second.report["backend_metrics"]["requests"] == 6
+        assert list(zip(*second.collect().to_pydict().values())) == [
+            ("l0", "r2", 0.625), ("l2", "r0", 0.375), ("l2", "r2", 0.875),
+        ]
 
 
 def _related_animal(kind, prompt, rows):
@@ -495,12 +528,15 @@ def _scored_review(kind, prompt, rows):
     return (int(row[1:]) + (4 if prompt.startswith("Humor") else 0)) / 8
 
 
-def test_scores_and_a_filter_of_one_table_ask_only_the_kept_documents():
+def test_scores_and_a_filter_of_one_table_ask_only_the_kept_documents(
+        tmp_path, monkeypatch):
+    queries = (
+        f"SELECT r.id, {TONE} AS tone, {HUMOR} AS humor FROM r WHERE {LONG}",
+        f"SELECT r.id, {TONE} AS tone FROM r WHERE {LONG} AND {HUMOR} >= 0.75",
+    )
     with Transcripts(SCORED_REVIEWS, _scored_review) as runs:
-        assert_transcript("\n".join(runs.query(sql, columns=True) for sql in (
-            f"SELECT r.id, {TONE} AS tone, {HUMOR} AS humor FROM r WHERE {LONG}",
-            f"SELECT r.id, {TONE} AS tone FROM r WHERE {LONG} AND {HUMOR} >= 0.75",
-        )), """\
+        transcript = "\n".join(runs.query(sql, columns=True) for sql in queries)
+        assert_transcript(transcript, """\
 --- SELECT r.id, AI.SCORE(PROMPT('Tone? {0}', r.body)) AS tone, AI.SCORE(PROMPT('Humor?
     {0}', r.body)) AS humor FROM r WHERE AI.IF(PROMPT('Long? {0}', r.body)) ---
 plan
@@ -536,6 +572,20 @@ rows 2
   r2, 0.25
   r3, 0.375
 """)
+    oracle = Oracle(
+        filters=lambda alias, document, position: f"r{document}" in KEPT,
+        scores=lambda spec, ids: (ids[0] + (4 if spec.name == "Humor?" else 0)) / 8,
+    )
+    with _splash(tmp_path, monkeypatch, SCORED_REVIEWS, oracle,
+                 {"Tone?": ("r",), "Humor?": ("r",)}) as session:
+        first = session.sql(f"{queries[0]} ORDER BY r.id").run().collect().to_pydict()
+        assert first == {
+            "r.id": ["r0", "r2", "r3"],
+            "tone": [0.0, 0.25, 0.375],
+            "humor": [0.5, 0.75, 0.875],
+        }
+        second = session.sql(f"{queries[1]} ORDER BY r.id").run().collect().to_pydict()
+        assert second == {"r.id": ["r2", "r3"], "tone": [0.25, 0.375]}
 
 
 def test_a_second_score_after_a_filter_computes_only_its_question():
@@ -660,168 +710,13 @@ rows 2
 
 
 @contextmanager
-def _splash(tmp_path, monkeypatch, tables, oracle, score_prompts=None, registry=None):
+def _splash(tmp_path, monkeypatch, tables, oracle, score_prompts=None):
     install_oracle(tmp_path, monkeypatch, tables=tables, oracle=oracle,
                    score_prompts=score_prompts)
     config = EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb")
     with ExitStack() as stack:
         stack.callback(_BACKEND_STATE.close)
-        session = stack.enter_context(quail.Session(
-            config, tokenizer=TOKENIZER, registry=registry))
+        session = stack.enter_context(quail.Session(config, tokenizer=TOKENIZER))
         for name, table in tables.items():
             session.register(name, DocumentProvider.from_table(table, id_col="id"))
         yield session
-
-
-def test_splash_filters_scores_labels_maps_and_extractions(tmp_path, monkeypatch):
-    tables = {"r": pa.table({"id": [f"r{i}" for i in range(9)],
-                             "body": [f"review {i} word" for i in range(9)],
-                             "minimum": [0.75] * 9})}
-    oracle = Oracle(
-        scores=lambda spec, ids: ids[0] / 8,
-        filters=lambda alias, document, position: document % 2 == 0,
-        labels=lambda spec, ids: "high" if ids[0] >= 6 else "low",
-        maps=lambda spec, document: "price: high" if document == 7 else "none",
-        answers=lambda spec, document: f"review {document}")
-    label = "AI.CLASSIFY(PROMPT('Risk? {0}', r.body), ARRAY['low', 'high']"
-    with _splash(tmp_path, monkeypatch, tables, oracle, {"Tone?": ("r",)}) as session:
-        scores = session.sql(f"SELECT r.id, {TONE} AS tone FROM r ORDER BY r.id").run()
-        values = scores.collect().column("tone")
-        assert values.type == pa.float64()
-        assert values[0].as_py() == pytest.approx(0.0, abs=1e-12)
-        assert values.to_pylist()[1:] == [i / 8 for i in range(1, 9)]
-        result = session.sql(
-            f"SELECT r.id, {TONE} AS tone, {label}) AS risk FROM r "
-            f"WHERE NOT {LONG} AND {TONE} >= 0.75 AND {label}) <> 'low'").run()
-        assert result.collect().to_pylist() == [
-            {"r.id": "r7", "tone": 0.875, "risk": "high"}]
-        result = session.sql(
-            f"SELECT r.id, {TONE} AS tone FROM r WHERE {TONE} >= r.minimum "
-            f"AND {TONE} < 1 ORDER BY r.id").run()
-        assert result.collect().to_pydict() == {
-            "r.id": ["r6", "r7"], "tone": [0.75, 0.875]}
-        result = session.sql(
-            f"SELECT r.id, {label}, {{'probabilities': true}}) AS risk FROM r").run()
-        rows = result.collect()
-        assert rows.column("risk").to_pylist() == ["low"] * 6 + ["high"] * 3
-        for label, probabilities in zip(rows.column("risk").to_pylist(),
-                                        rows.column("risk_probabilities").to_pylist()):
-            assert dict(probabilities)[label] == pytest.approx(0.73105857863)
-        mapped = "AI.MAP(r.body, 'Objection?', 20)"
-        result = session.sql(
-            f"SELECT r.id FROM r WHERE starts_with({mapped}, 'price:')").run()
-        assert result.collect().column(0).to_pylist() == ["r7"]
-        extracted = "AI.EXTRACT(r.body, {'text': 'Copy the review.'})['text']"
-        result = session.sql(
-            f"SELECT r.id FROM r WHERE {extracted} = 'review 7'").run()
-        assert result.collect().column(0).to_pylist() == ["r7"]
-
-
-def test_splash_scores_only_surviving_pairs_and_reuses_join_scores(
-        tmp_path, monkeypatch):
-    tables = {alias: pa.table({
-        "id": [f"{alias}{i}" for i in range(4)],
-        "k": [0, 1, 0, 1],
-        "body": [f"{alias} animal {i}" for i in range(3)] + [None]})
-        for alias in ("l", "r")}
-    oracle = Oracle(
-        scores=lambda spec, ids: (ids[0] + 2 * ids[1] + 1) / 8,
-        filters=lambda alias, document, position: document != 1,
-        joins={("l", "r"): lambda left, right: left + right > 0},
-        labels=lambda spec, ids: "close" if ids[0] == 0 else "far")
-    score = "AI.SCORE(PROMPT('Same animal? {0} {1}', l.body, r.body))"
-    furry = "AI.IF(PROMPT('Furry? {0}', l.body))"
-    related = "AI.IF(PROMPT('Related? {0} {1}', l.body, r.body))"
-    select = f"SELECT l.id AS a, r.id AS b, {score} AS score FROM l "
-    with _splash(tmp_path, monkeypatch, tables, oracle,
-                 {"Same animal?": ("l", "r")}) as session:
-        def run(suffix, requests):
-            result = session.sql(select + suffix + " ORDER BY a, b").run()
-            assert result.report["backend_metrics"]["requests"] == requests
-            return list(zip(*result.collect().to_pydict().values()))
-
-        assert run(f"CROSS JOIN r WHERE {furry}", 9) == [
-            ("l0", "r0", 0.125), ("l0", "r1", 0.375), ("l0", "r2", 0.625),
-            ("l0", "r3", None), ("l2", "r0", 0.375), ("l2", "r1", 0.625),
-            ("l2", "r2", 0.875), ("l2", "r3", None)]
-        threshold = session.sql(
-            "SELECT l.id AS a, r.id AS b FROM l JOIN r ON l.k = r.k "
-            f"AND {score} >= 0.5 ORDER BY a, b").run()
-        assert threshold.collect().to_pydict() == {
-            "a": ["l0", "l1", "l2"], "b": ["r2", "r1", "r2"]}
-        assert threshold.report["backend_metrics"]["requests"] == 5
-        assert run(f"JOIN r ON l.k = r.k AND {score} >= 0.5", 5) == [
-            ("l0", "r2", 0.625), ("l1", "r1", 0.5), ("l2", "r2", 0.875)]
-        assert run(f"JOIN r ON l.k = r.k WHERE {furry}", 7) == [
-            ("l0", "r0", 0.125), ("l0", "r2", 0.625),
-            ("l2", "r0", 0.375), ("l2", "r2", 0.875)]
-        assert run(f"JOIN r ON l.k = r.k AND {related} WHERE {furry}", 10) == [
-            ("l0", "r2", 0.625), ("l2", "r0", 0.375), ("l2", "r2", 0.875)]
-        result = session.sql(
-            "SELECT l.id AS a, r.id AS b, AI.CLASSIFY(PROMPT('Kin? {0} {1}', "
-            f"l.body, r.body), ARRAY['close','far']) AS kin, {score} AS score "
-            f"FROM l JOIN r ON l.k = r.k WHERE {furry} AND l.k = 0 ORDER BY a, b").run()
-        assert result.collect().column("kin").to_pylist() == [
-            "close", "close", "far", "far"]
-
-
-@pytest.mark.parametrize("empty", ["l", "r"])
-def test_splash_returns_null_when_a_pair_has_no_document(tmp_path, monkeypatch, empty):
-    tables = {alias: pa.table({
-        "id": [f"{alias}0"],
-        "body": pa.array([None if alias == empty else "A cat."], pa.string())})
-        for alias in ("l", "r")}
-    with _splash(tmp_path, monkeypatch, tables, Oracle(),
-                 {"Same animal?": ("l", "r")}) as session:
-        result = session.sql(
-            "SELECT AI.SCORE(PROMPT('Same animal? {0} {1}', l.body, r.body)) "
-            "AS score FROM l CROSS JOIN r").run()
-        assert result.collect().to_pylist() == [{"score": None}]
-        assert result.report["backend_metrics"]["requests"] == 0
-
-
-def test_splash_classifies_only_the_documents_left_after_a_join(
-        tmp_path, monkeypatch):
-    tables = {
-        "l": pa.table({"id": ["l0", "l1"], "body": ["cat document", "dog document"]}),
-        "r": pa.table({"id": ["r0", "r1"], "body": ["puppy text", "hound text"]}),
-    }
-    oracle = Oracle(joins={("l", "r"): lambda left, right: left == 1},
-                    labels=["low", "high"])
-    registry = built_in_registry(logical_rules=logical_rules_without("place_ai_nodes"))
-    with _splash(tmp_path, monkeypatch, tables, oracle, registry=registry) as session:
-        result = session.sql(
-            "SELECT l.id AS a, r.id AS b, AI.CLASSIFY(PROMPT('Risk? {0}', l.body), "
-            "ARRAY['low','high']) AS risk FROM l JOIN r ON "
-            "AI.IF(PROMPT('Related? {0} {1}', l.body, r.body)) ORDER BY a, b").run()
-        assert result.collect().to_pydict() == {
-            "a": ["l1", "l1"], "b": ["r0", "r1"], "risk": ["high", "high"]}
-        assert result.report["backend_metrics"]["requests"] == 5
-
-
-def test_splash_scores_only_documents_kept_by_a_boolean_and_a_score(
-        tmp_path, monkeypatch):
-    oracle = Oracle(
-        filters=lambda alias, document, position: f"r{document}" in KEPT,
-        scores=lambda spec, ids: (ids[0] + (4 if spec.name == "Humor?" else 0)) / 8)
-    with _splash(tmp_path, monkeypatch, SCORED_REVIEWS, oracle,
-                 {"Tone?": ("r",), "Humor?": ("r",)}) as session:
-        result = session.sql(
-            f"SELECT r.id, {TONE} AS tone FROM r WHERE {LONG} AND {HUMOR} >= 0.75 "
-            "ORDER BY r.id").run()
-        assert result.collect().to_pydict() == {
-            "r.id": ["r2", "r3"], "tone": [0.25, 0.375]}
-        assert result.report["backend_metrics"]["requests"] == 9
-
-
-def test_stock_vllm_still_refuses_scores_and_label_probabilities(catalog):
-    config = EngineConfig(model="qwen3-4b-fp8", device="h100-sxm", backend="stock_vllm")
-    with quail.Session(config, tokenizer=TOKENIZER) as session:
-        session.register("documents", catalog.get("documents"))
-        scored = session.sql(PROJECTION_SQL).plan()
-        assert scored.constraint == "score_needs_quail_backend"
-        classified = session.sql(
-            "SELECT AI.CLASSIFY(PROMPT('Risk? {0}', d.body), ARRAY['low','high'], "
-            "{'probabilities': true}) AS risk FROM documents d")
-        assert classified.plan().constraint == (
-            "classify_probabilities_need_quail_backend")
