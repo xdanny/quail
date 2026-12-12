@@ -163,13 +163,17 @@ Splash's `DocumentCopyMaskProvider` constrains every generated `AI.EXTRACT` toke
 | `AI.EXTRACT` | Each question's answer, as text copied from the document |
 | `AI.EXTRACT_SPAN` | The position of each `AI.EXTRACT` answer in the document |
 | `AI.MAP` | Open-ended text: the model's answer to your instruction, up to a token limit |
+| `AI.PARSE_DOCUMENT` | Stored text from a PDF, extracted in Rust DataFusion with no model |
+| `AI.PDF_PAGES` | Each page of a PDF rendered as a PNG image in Rust DataFusion |
+| `AI.IMAGE` | A PNG or JPEG shrunk on CPU to a maximum longest edge |
 | `AI.SAE_FEATURES` | The model's strongest internal features for the prompt |
 
-Splash supports `AI.IF` (filters, negations, and joins), `AI.SCORE`
+Splash runs `AI.IF` (filters, negations, and joins), `AI.SCORE`
 (single-table, two-table, and score joins), `AI.CLASSIFY` (including
 label probabilities), `AI.EXTRACT`, `AI.EXTRACT_SPAN`, and `AI.MAP`
-(including predicates on mapped or extracted answers). Splash refuses
-`AI.SAE_FEATURES`.
+(including predicates on mapped or extracted answers). DataFusion runs
+`AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and `AI.IMAGE` directly on CPU with
+no model. Splash refuses `AI.SAE_FEATURES`.
 
 The [SQL reference](https://fsdatalab.github.io/quail/docs/user-guide/sql)
 describes each function. The model decides which functions you can use;
@@ -184,6 +188,7 @@ of Qwen3.5 27B and 9B, and run `AI.IF` filters, `AI.SCORE`, and
 
 - **`AI.SAE_FEATURES` and custom CUDA kernels.** `QuailBackend` runs a custom CUDA executor built on PyTorch, Triton paged-KV kernels, FlashAttention 4, and DeepGEMM. Porting `QuailBackend` directly to MLX would require rewriting custom CUDA kernels in Metal, whereas Apple Silicon uses native Splash (`splash serve-native`) over protocol 18 instead. Protocol 18 returns final-layer vocabulary logits and generated tokens, not intermediate transformer hidden states, so Splash refuses `AI.SAE_FEATURES` (`sae_features_needs_quail_backend`). Bundled Apple Silicon models also include no Sparse Autoencoder weights.
 - **Row-level preconditions and `OR` short-circuiting.** Splash lowers each model region to one `RequestExecution` operator rather than `QuailBackend`'s per-row demand-propagation graph. Splash refuses `CASE WHEN` preconditions over AI columns (`precondition_needs_quail_backend`) and `OR` predicates combining `AI.IF` (`or_filter_needs_quail_backend`).
+- **Image inputs inside model prompts.** DataFusion evaluates `AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and `AI.IMAGE` on Apple Silicon, and Splash queries can read PDF text returned by `AI.PARSE_DOCUMENT`. Passing raw images or `AI.IMAGE` / `AI.PDF_PAGES` columns directly into a model call requires a CUDA vision model (`splash reads no image documents`), because `SplashClient` currently submits token IDs without `image_pixels`.
 - **Specialized architectures and multi-GPU execution.** Bidirectional encoder models (`mammoth-1`, `elephant-1`), diffusion canvas models (`d1-*`), and multi-GPU data parallelism (`gpus > 1`) run on CUDA `QuailBackend` only. Splash runs causal and hybrid Gated DeltaNet models on one Apple Silicon unified-memory engine (`gpus = 1`).
 - **Single-engine locking and unified memory.** One `qwen4-35b-oq6e-mtp` instance reserves about 40.6 GB of Metal memory on a 64 GB Mac, and `inkling-2-mini-native` reserves 28.0 GB. Quail acquires a host-wide Splash lock and checks active weight shards across all registered Splash checkpoints, refusing to boot a second Splash model (such as `inkling` alongside `qwen4`) while another engine holds weights open.
 - **Cross-platform precision and span boundaries.** Apple Silicon configurations run quantized MLX weights (such as 6.67-bit `qwen4-35b-oq6e-mtp`) with `nvfp4` or `int8` KV and `int8` cached recurrent states by default, whereas CUDA configurations such as `qwen4-35b-a3b-fp8` run FP8 weights with BF16 KV. Near-tied token scores can flip across quantizations, and Splash's copy-trie mask on `AI.EXTRACT` can stop at a different valid span boundary from CUDA's unrestricted top-1 stop heuristic. Users can set `QUAIL_SPLASH_KV_FORMAT=bf16` and `QUAIL_SPLASH_CACHED_STATES=exact` for tighter cold-versus-warm agreement on Qwen4.

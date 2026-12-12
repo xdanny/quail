@@ -9,13 +9,13 @@ Start with Qwen3 4B on an H100 unless your query needs a specialized model.
 
 | Local model | `model` value | Verification |
 | --- | --- | --- |
-| Qwen4-35B-A3B oQ6e | `qwen4-35b-oq6e-mtp` | End-to-end SQL on an M5 Pro with 64 GB, using the Inco AI DFlash2 draft. |
-| Inkling 2 Mini | `inkling-2-mini-native` | SQL planning only. For Splash, select `int8` or `bf16` KV. |
+| Qwen4-35B-A3B oQ6e | `qwen4-35b-oq6e-mtp` | End-to-end SQL on an M5 Pro with 64 GB (`nvfp4`, `int8`, or `bf16` KV), using the Inco AI DFlash2 draft. |
+| Inkling 2 Mini | `inkling-2-mini-native` | End-to-end SQL on an M5 Pro with 64 GB (`int8` or `bf16` KV), using the Inco AI Inkling 2 Mini DFlash2 draft. |
 
 Run `tools/serve` on the Mac and use `quail.Session.connect()` on the client.
 The bundled `apple-m5-pro-64gb` profile also selects Splash for in-process SQL.
-Qwen4 used about 40 GB on the benchmark Mac. Unload other copies before running
-Qwen4 on a 64 GB machine. Set `QUAIL_SPLASH_MAX_MEMORY` to fit your Mac.
+Qwen4 reserves about 40.6 GB on a 64 GB Mac, and Quail acquires a host-wide Splash
+lock so only one Splash model loads at a time. Set `QUAIL_SPLASH_MAX_MEMORY` to fit your Mac.
 
 ```python
 import quail
@@ -24,8 +24,12 @@ config = quail.EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64g
 assert config.backend == "splash"
 ```
 
-Splash supports boolean filters and joins, classification, extraction, spans and
-mapping. Splash refuses `AI.SCORE` and `AI.SAE_FEATURES`. The device lists
+Splash supports boolean filters and joins (`AI.IF`), scoring (`AI.SCORE`),
+classification (`AI.CLASSIFY`, including label probabilities), extraction
+(`AI.EXTRACT` and `AI.EXTRACT_SPAN`), and mapping (`AI.MAP`), while DataFusion
+runs `AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and `AI.IMAGE` on CPU. Splash refuses
+`AI.SAE_FEATURES`, `CASE WHEN` preconditions on AI columns, `OR` predicates
+combining `AI.IF`, and raw image inputs inside model prompts. The device lists
 `splash_kv_formats` in preference order. Quail selects the first format the model
 supports. The model names its draft in `splash_draft`.
 [Setup, precision and examples](/docs/user-guide/apple-silicon-mlx)

@@ -25,7 +25,10 @@ Configure the session with a vision model when your query reads images or
 - `qwen4-35b-a3b-fp8`
 
 [Models and GPUs](/docs/user-guide/models) lists the GPUs able to run each
-model.
+model. Apple Silicon Splash runs `AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and
+`AI.IMAGE` in DataFusion and accepts PDF text from `AI.PARSE_DOCUMENT` inside
+model prompts; passing image or `AI.PDF_PAGES` columns directly into a model
+call requires a CUDA vision model.
 
 ## Images
 
