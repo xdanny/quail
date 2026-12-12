@@ -143,7 +143,7 @@ with quail.Session.connect() as session:
         print(session.sql(sql).collect().to_pylist())
 ```
 
-Native Splash supports all six operations and `AI.EXTRACT_SPAN`. Replace `AI.EXTRACT` with `AI.EXTRACT_SPAN` to get start and exclusive end character positions for each copied field. Qualify the document column (`t.body`) in extraction calls. Splash refuses `AI.SAE_FEATURES`, `CASE WHEN` preconditions on AI columns, and `OR` predicates combining `AI.IF` during planning.
+Native Splash supports all six model operations and `AI.EXTRACT_SPAN`, while DataFusion runs `AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and `AI.IMAGE` on CPU with no model. Replace `AI.EXTRACT` with `AI.EXTRACT_SPAN` to get start and exclusive end character positions for each copied field. Qualify the document column (`t.body`) in extraction calls. Splash refuses `AI.SAE_FEATURES`, `CASE WHEN` preconditions on AI columns, `OR` predicates combining `AI.IF`, and raw image inputs inside model prompts (`splash reads no image documents`; read stored PDF text with `AI.PARSE_DOCUMENT`).
 
 Limit the input **before** asking the model to scan a large table. An outer `LIMIT` after an AI filter can still require testing many rows to find enough matches.
 
