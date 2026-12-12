@@ -1,4 +1,5 @@
 name = "inkling-2-mini-native"
+mlx_draft = "inkling-2-mini-dflash2"
 mlx_kv_formats = ["int8", "bf16"]
 hf_name = "~/.omlx/models/inkling-2-mini-native"
 revision = ""

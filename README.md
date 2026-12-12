@@ -36,12 +36,12 @@ we use DataFusion to parse, plan, and run the rest of the SQL.
 ```bash
 git clone https://github.com/xdanny/quail-mlx.git
 cd quail-mlx
-uv python install 3.12
-tools/build.sh --python 3.12 --no-dev
+tools/bench --check
 ```
 
-[Install the checkpoint, tokenizer, draft and Splash](docs/apple-silicon-mlx.md)
-first. Qwen4 used about 40 GB on the benchmark Mac. Unload it from oMLX before running Splash on a 64 GB Mac. Run the example with `.venv/bin/python`.
+`tools/bench` uses `uv` to build a separate Python 3.12 environment in `.venv-mlx`. It defaults to native Splash. The check prepares local files and validates the tokenizer without loading weights. [Install the checkpoint, tokenizer, draft and Splash](docs/apple-silicon-mlx.md) if needed. A source build needs Rust and the Xcode Command Line Tools.
+
+Unload other local models before running inference on a 64 GB Mac. Qwen4 used about 40 GB on the benchmark Mac. Run the example with `.venv-mlx/bin/python`.
 
 ```python
 import pyarrow as pa
@@ -63,8 +63,7 @@ with quail.Session(config=config) as session:
     print(result.collect().to_pylist())
 ```
 
-Already sharing the model with other apps? Run `omlx serve --base-path ~/.omlx --headless`
-if the server is stopped and select `backend="omlx"` in the same example.
+If other apps share an oMLX server, select `backend="omlx"` to reuse it. Native Splash talks directly to the engine and runs independently of oMLX.
 For NVIDIA hardware, see the [upstream CUDA quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart).
 
 ## Choose a benchmark
@@ -73,12 +72,14 @@ Run one command at a time from the checkout. The ticket benchmark uses synthetic
 
 | Target | Command |
 | --- | --- |
-| Share a running oMLX server | `.venv/bin/python -m bench omlx --lanes 4` |
-| Start native Splash after unloading other models | `.venv/bin/python -m bench splash --lanes 8 --kv auto` |
-| Run Quail on a local H100 | `.venv/bin/python -m bench cuda --device h100-sxm` |
-| Preview a cloud submission | `.venv/bin/python -m bench modal --query IMDB-4 --dry-run` |
+| Run native Splash | `tools/bench --rows 24` |
+| Choose Splash lanes and KV | `tools/bench splash --lanes 8 --kv auto` |
+| Check a running oMLX server | `tools/bench omlx --check` |
+| Share a running oMLX server | `tools/bench omlx --lanes 8` |
+| Run Quail on a local H100 | `tools/bench cuda --device h100-sxm` |
+| Preview a cloud submission | `tools/bench modal --query IMDB-4 --dry-run` |
 
-The MLX commands need neither vLLM nor Modal. For local CUDA, build with `tools/build.sh --no-dev --extra cuda`. Add `--group benchmark` to either build for quail-b, then append `--query IMDB-4 --sf 0.1` to a local command. The full development build (`tools/build.sh`) includes the Modal CLI and test dependencies. Remove `--dry-run` to submit to Modal with a configured account.
+The launcher selects dependencies from `uv.lock` for each target. MLX ticket benchmarks omit vLLM, Torch, Modal and quail-b. Local CUDA uses `.venv-cuda`. Modal uses `.venv-modal` and needs a configured account for submissions. Append `--query IMDB-4 --sf 0.1` to a local command to install and run quail-b. Access to the private quail-b repository is required for those queries.
 
 ## AI functions
 

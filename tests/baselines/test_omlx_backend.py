@@ -320,3 +320,38 @@ def test_local_benchmark_reuses_http_without_modal(server, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "measure filter" in output and "measure map" in output
     assert len(requests) == 8
+
+
+def test_moved_model_directory_supplies_both_planner_and_http(tmp_path, monkeypatch):
+    home = tmp_path / "custom"
+    home.mkdir()
+    target = tmp_path / "weights" / MODEL
+    target.parent.mkdir()
+    target.symlink_to(TOKENIZER, target_is_directory=True)
+    (home / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": {"model_dirs": [str(tmp_path / "absent"), str(target.parent)]},
+                "server": {"host": "127.0.0.1", "port": 8942},
+            }
+        )
+    )
+    monkeypatch.setenv("OMLX_BASE_PATH", str(home))
+    monkeypatch.delenv("QUAIL_MLX_MODELS_DIR", raising=False)
+    monkeypatch.delenv("QUAIL_OMLX_BASE_URL", raising=False)
+    with omlx._connection() as http:
+        assert http.base_url.port == 8942
+    with quail.Session(CONFIG) as session:
+        assert session.tokenizer_file == str(target.resolve() / "tokenizer.json")
+        session.register(
+            "documents", pa.table({"id": ["a"], "body": ["pear"]}), id_col="id"
+        )
+        assert "backend=omlx" in session.sql(FILTER_SQL).explain()
+
+
+def test_a_different_server_model_fails_before_generation(server, monkeypatch):
+    session, requests = server
+    monkeypatch.setenv("QUAIL_OMLX_MODEL", "missing")
+    with pytest.raises(RuntimeError, match="does not advertise"):
+        session.sql(FILTER_SQL).collect()
+    assert not requests

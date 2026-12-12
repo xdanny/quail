@@ -1,4 +1,5 @@
 name = "qwen4-35b-oq6e-mtp"
+mlx_draft = "qwen4-35b-dflash2"
 mlx_kv_formats = ["nvfp4", "int8", "bf16"]
 base = "qwen4-35b-a3b-fp8"
 hf_name = "~/.omlx/models/qwen4-35b-oq6e-mtp"

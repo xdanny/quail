@@ -1,10 +1,10 @@
 """Run a local SQL benchmark or a quail-b query on one target."""
 
 import argparse
-import os
 import shlex
 import subprocess
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from importlib.util import find_spec
 
@@ -45,6 +45,12 @@ def arguments():
             command.add_argument("--data-dir", help="local quail-b Parquet files")
         if apple:
             command.add_argument("--lanes", type=int)
+            command.add_argument("--models-dir", help="parent of the local checkpoints")
+            command.add_argument(
+                "--check", action="store_true", help="check the setup without inference"
+            )
+        if mode == "omlx":
+            command.add_argument("--base-url", help="existing oMLX server URL")
         if mode == "splash":
             command.add_argument("--kv", choices=("auto", "nvfp4", "int8", "bf16"))
     args = parser.parse_args()
@@ -61,20 +67,13 @@ def arguments():
         parser.error("--sf, --output-dir and --data-dir require --query")
     if args.rows is not None and args.rows < 1:
         parser.error("--rows must be positive")
-    if args.mode in ("omlx", "splash") and args.lanes is not None:
-        if args.lanes < 1 or (args.mode == "splash" and args.lanes > 8):
+    if args.mode in ("omlx", "splash"):
+        if args.check and (args.plan_only or args.query or args.rows is not None):
+            parser.error("--check runs without --plan-only, --query or --rows")
+        if args.lanes is not None and (
+            args.lanes < 1 or (args.mode == "splash" and args.lanes > 8)
+        ):
             parser.error("--lanes must be positive and Splash supports at most 8")
-        key = (
-            "QUAIL_SPLASH_MAX_CONCURRENT"
-            if args.mode == "splash"
-            else "QUAIL_OMLX_MAX_CONCURRENCY"
-        )
-        os.environ[key] = str(args.lanes)
-    if args.mode == "splash":
-        if args.kv:
-            os.environ["QUAIL_SPLASH_KV_FORMAT"] = args.kv
-        os.environ.setdefault("QUAIL_SPLASH_MAX_CACHE_DISK", "0")
-
     return args
 
 
@@ -90,15 +89,17 @@ def main():
         device=args.device,
         model=args.model,
     )
-    if args.mode == "splash":
-        from quail.baselines.splash import launch_options
-        from quail.specs import DEVICES, MODELS
+    setup = nullcontext()
+    if args.mode in ("splash", "omlx"):
+        from bench.mlx import environment
 
-        try:
-            options = launch_options(MODELS[config.model], DEVICES[config.device])
-        except (KeyError, ValueError) as error:
-            raise SystemExit(f"Invalid Splash configuration: {error}") from error
-        print("Splash", options)
+        setup = environment(args)
+    with setup:
+        if not getattr(args, "check", False):
+            run_local(args, config)
+
+
+def run_local(args, config):
     if args.query:
         if find_spec("quail_b") is None:
             raise SystemExit(

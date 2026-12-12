@@ -16,7 +16,8 @@ from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
 from quail.physical.plan import Refusal, RefusalError
-from quail.specs.files import resolve_model_path
+from quail.specs.files import resolve_model_path, tokenizer_file_in
+from quail.specs.mlx import tokenizer_source
 
 
 class Session:
@@ -197,10 +198,9 @@ class Session:
     @property
     def tokenizer_file(self) -> str:
         """Return the path of the model's ``tokenizer.json``."""
-        from quail.specs.files import tokenizer_file_in
-
         directory = self._tokenizer_directory or resolve_model_path(
-            self.model.hf_name, self.model.revision, include_weights=False)
+            tokenizer_source(self.model, self.config.backend),
+            self.model.revision, include_weights=False)
         return tokenizer_file_in(directory)
 
     @property
@@ -224,9 +224,5 @@ class Session:
         find the word each label token starts.
         """
         if self._tokenizer is None:
-            from quail.specs.files import tokenizer_file_in
-
-            directory = self._tokenizer_directory or resolve_model_path(
-                self.model.hf_name, self.model.revision, include_weights=False)
-            self._tokenizer = Tokenizer(tokenizer_file_in(directory))
+            self._tokenizer = Tokenizer(self.tokenizer_file)
         return self._tokenizer

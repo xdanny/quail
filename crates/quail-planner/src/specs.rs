@@ -101,6 +101,8 @@ pub struct ModelSpec {
     #[serde(default)]
     pub mlx_kv_formats: Vec<String>,
     #[serde(default)]
+    pub mlx_draft: Option<String>,
+    #[serde(default)]
     pub w_mem_bytes: f64,
     #[serde(default)]
     pub vocab: i64,

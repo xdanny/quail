@@ -2751,6 +2751,10 @@ dev = [
     { name = "vllm", marker = "sys_platform == 'linux'" },
     { name = "vulture" },
 ]
+modal = [
+    { name = "modal", extra = ["api-proxy-support"] },
+    { name = "quail-b" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -2785,6 +2789,10 @@ dev = [
     { name = "tree-sitter-rust", specifier = "==0.24.2" },
     { name = "vllm", marker = "sys_platform == 'linux'", specifier = "==0.29.0" },
     { name = "vulture", specifier = "==2.16" },
+]
+modal = [
+    { name = "modal", extras = ["api-proxy-support"], specifier = "==1.5.4" },
+    { name = "quail-b", git = "https://github.com/fsdatalab/quail-bench.git?rev=3f2d926" },
 ]
 
 [[package]]

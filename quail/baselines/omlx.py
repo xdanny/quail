@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from itertools import repeat
-from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
@@ -18,13 +16,11 @@ from gigatoken import Tokenizer
 from quail.backends.hardware import mlx_support
 from quail.baselines.request import RequestBackend
 from quail.specs.files import resolve_model_path, tokenizer_file_in
+from quail.specs.mlx import omlx_settings, tokenizer_source
 
 
 def _connection():
-    try:
-        settings = json.loads((Path.home() / ".omlx/settings.json").read_text())
-    except FileNotFoundError:
-        settings = {}
+    settings = omlx_settings()
     server = settings.get("server", {})
     host = server.get("host", "127.0.0.1")
     if host in ("0.0.0.0", "::"):
@@ -188,6 +184,28 @@ class OmlxClient:
         self.http.close()
 
 
+def check_model(http, model):
+    response = http.get("/v1/models").raise_for_status()
+    if not any(item.get("id") == model for item in response.json()["data"]):
+        raise ValueError(
+            f"oMLX does not advertise {model!r}. Check QUAIL_OMLX_BASE_URL "
+            "or set QUAIL_OMLX_MODEL to the matching server ID."
+        )
+
+
+def server_model(spec):
+    return os.environ.get("QUAIL_OMLX_MODEL") or spec.name
+
+
+def http_workers(device):
+    workers = int(
+        os.environ.get("QUAIL_OMLX_MAX_CONCURRENCY", device.mlx_max_concurrent or 4)
+    )
+    if workers < 1:
+        raise ValueError("QUAIL_OMLX_MAX_CONCURRENCY must be positive")
+    return workers
+
+
 class OmlxEngine:
     kind = "omlx"
     runtime_package = "httpx"
@@ -203,12 +221,10 @@ class OmlxEngine:
 
     def boot(self, spec, allowed_ids, *, device, resources):
         directory = resolve_model_path(
-            spec.hf_name, spec.revision, include_weights=False
+            tokenizer_source(spec, self.kind), spec.revision, include_weights=False
         )
         tokenizer = Tokenizer(tokenizer_file_in(directory))
-        workers = int(os.environ.get("QUAIL_OMLX_MAX_CONCURRENCY", 4))
-        if workers < 1:
-            raise ValueError("QUAIL_OMLX_MAX_CONCURRENCY must be positive")
+        workers = http_workers(device)
         turn_end = re.match(r"<[^>]+>", spec.turn_suffix)
         stop = [turn_end.group()] if turn_end else []
         if spec.arch == "inkling2_loop":
@@ -216,13 +232,13 @@ class OmlxEngine:
         client = OmlxClient(
             _connection(),
             tokenizer,
-            os.environ.get("QUAIL_OMLX_MODEL") or spec.name,
+            server_model(spec),
             stop,
             workers,
             turn_suffix=spec.turn_suffix,
         )
         resources.callback(client.close)
-        client.http.get("/v1/models").raise_for_status()
+        check_model(client.http, client.model)
         params = dict(client.decode_params(1), allowed_token_ids=tuple(allowed_ids))
         return {
             "client": client,

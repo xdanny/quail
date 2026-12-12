@@ -6,6 +6,7 @@ __pycache__/
 .env
 .DS_Store
 .venv/
+.venv-*/
 logs/
 results/logs/
 # teed run logs are local artifacts; the result JSONs carry the numbers.
