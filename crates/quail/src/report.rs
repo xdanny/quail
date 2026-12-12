@@ -338,7 +338,12 @@ pub fn region_report(
         .filter(|(node, _)| node.is_inference())
         .map(|(_, metrics)| metrics["extension"].clone())
         .collect();
-    report.insert("backend_metrics".into(), json!({"inferences": inferences}));
+    let backend_metrics = nodes
+        .iter()
+        .find(|(node, _)| matches!(node, PhysicalNode::RequestExecution(_)))
+        .map(|(_, metrics)| metrics["extension"].clone())
+        .unwrap_or_else(|| json!({"inferences": inferences}));
+    report.insert("backend_metrics".into(), backend_metrics);
     let measured: Map<String, Value> = (nodes.iter())
         .map(|(node, metrics)| (node.id().to_string(), scalar_metrics(metrics)))
         .collect();

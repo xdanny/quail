@@ -23,14 +23,13 @@ from quail.backends.quail.executor.models.base import ModelPipeline
 from quail.backends.quail.executor.pages import PageArena
 from quail.backends.quail.graph import (
     answer_region,
-    payload_tables,
     region_report,
     serve_region,
 )
 from quail.common.tokens import token_table
 from quail.execution.finished import finished_rows, hinted_tables, region_hint
 from quail.execution.runner import compute_subgraph
-from quail.execution.stages import plain
+from quail.execution.stages import payload_tables, plain
 from quail.physical import (
     PhysicalGraph,
     Scan,

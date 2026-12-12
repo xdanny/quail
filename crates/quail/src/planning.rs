@@ -660,6 +660,10 @@ fn request_outcome(
     let plan = &found[selected];
     let mut plan_settings = plan["settings"].clone();
     plan_settings["candidates"] = candidates.into();
+    let graph = serde_json::from_value(plan["graph"].clone()).map_err(arrow_error)?;
+    let stages = quail_planner::plan::stages::stages(&graph, 1).map_err(CompileError::new)?;
+    plan_settings["stages"] = serde_json::to_value(stages).map_err(arrow_error)?;
+    plan_settings["writes_answers"] = alternatives[selected].operators.writes_answers().into();
     let envelope = serde_json::json!({
         "backend": request.backend_name, "model": context.model.name,
         "device": context.device.name, "gpus": 1,

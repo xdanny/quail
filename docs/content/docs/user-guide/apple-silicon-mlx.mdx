@@ -2,9 +2,43 @@
 title: Run Quail on Apple Silicon
 ---
 
-`tools/bench` runs native Splash by default. Quail launches `splash serve-native` directly and communicates over a binary pipe. The `omlx` mode sends HTTP requests to a server you already run. That server can use Splash internally. Both modes can read the same local checkpoints.
+Quail Server runs SQL on your Mac and sends token IDs to native Splash. The Mac needs no oMLX service, CUDA, vLLM or Modal account. A client submits the same SQL over Arrow Flight whether the server runs Splash or CUDA.
 
-**Load one Qwen4 instance at a time on a 64 GB Mac.** One instance used about 40.5 GB of Metal memory on the test M5 Pro, with a working-set limit of about 51.8 GiB. Unload Qwen4 or stop oMLX before using Splash. Exit the native Python process before switching back.
+**Load one Qwen4 instance at a time on a 64 GB Mac.** One instance used about 40.5 GB of Metal memory on the test M5 Pro. Stop other inference processes before the first AI query. You can start the server and explain queries without loading weights.
+
+## Start the server and connect
+
+After installing the runtime and checkpoint below, run the server from the checkout.
+
+```bash
+tools/bench --check
+tools/serve splash --kv auto --lanes 8
+```
+
+`tools/serve` uses Splash by default. Quail loads the model on the first AI query and keeps it warm for later clients. The server listens on `127.0.0.1:50051` and saves submitted queries and results under `quail-server-data/`. Use `--listen` and `--data` to change the address and storage directory.
+
+In another terminal, run the client from the same checkout.
+
+```bash
+tools/bench server --plan-only
+tools/bench server --rows 24
+```
+
+The first command uploads synthetic tickets and asks Quail Server to explain both queries. The second runs a warmup and a measurement. Each timer covers SQL submission, queue time, execution and downloading the rows. Table upload and report retrieval fall outside the timer. The client removes its temporary tables after each pass.
+
+The server queues SQL queries one at a time. Within a query, `--lanes` limits concurrent requests to Splash. The engine can offer fewer lanes. Check `max_num_seqs` and `kv_format` in the benchmark output for the effective settings. Set KV and lanes on the server when it starts.
+
+Connect from Python with `.venv-server/bin/python` after the first client command.
+
+```python
+import quail
+
+with quail.Session.connect("grpc://127.0.0.1:50051") as session:
+    print(session.config)
+    print(session.sql("SELECT 1").collect())
+```
+
+For another server, pass its Flight address to `Session.connect()` or `tools/bench server --endpoint`. Set `QUAIL_SERVER_TOKEN` on both sides to require a token. Keep the listener on loopback or use a secure tunnel. The server sends unencrypted traffic.
 
 ## Install Quail and choose a checkpoint
 
@@ -18,25 +52,25 @@ tools/bench --check
 
 The launcher uses `uv.lock` to create or update `.venv-mlx` with Python 3.12. The first build needs `rustup` and Xcode Command Line Tools. The check imports the Splash protocol, validates the tokenizer and prepares the local assembly without starting inference. Missing checkpoints need a separate download. The launcher leaves your development environment and oMLX settings alone.
 
-The examples use the folder layout `models/<name>` and `drafts/<draft>` under `~/.omlx` so existing downloads work. Native Splash needs no oMLX installation. For another location, pass `--models-dir /path/to/models`. Quail looks for a sibling `drafts` directory. Without an override, Quail reads `OMLX_BASE_PATH`, the Mac app's saved base path or `~/.omlx`, in order, and checks the configured model directories.
+Keep checkpoints under `~/.quail/models/<name>` and drafts under `~/.quail/drafts/<draft>`. Pass `--models-dir /path/to/models` to use another directory. Quail looks for a sibling `drafts` directory. Quail also reuses existing files under `~/.omlx` when the default Quail folders lack the selected model. The native path never reads oMLX settings.
 
 ### Qwen4-35B-A3B
 
 Qwen's 35B mixture-of-experts backbone activates about 3B parameters per token. It has 30 Gated DeltaNet recurrent layers and 10 Qwen Sparse Attention layers, plus a 20B n-gram embedding table and a 2B multi-token prediction (MTP) module. [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
-The local spec `qwen4-35b-oq6e-mtp` uses `Qwen4-35B-A3B-oQ6e-mtp`. Its backbone averages 6.665 bits per weight. The weights occupy 45.4 GiB on disk. oMLX's **SSD N-gram Offload** leaves 28.7 GiB of weights in memory, plus KV and runtime buffers. Review the checkpoint's Python tokenizer and chat code before enabling **Trust Remote Code** in oMLX. [MLX model card](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp)
+The local spec `qwen4-35b-oq6e-mtp` uses `Qwen4-35B-A3B-oQ6e-mtp`. Its backbone averages 6.665 bits per weight. The weights occupy 45.4 GiB on disk. [MLX model card](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp)
 
 Download the weights, Qwen's compatible JSON tokenizer, and the draft. Splash uses `incoai/Qwen4-35B-A3B-DFlash2` for block-diffusion drafting and bypasses the built-in one-token MTP head. Inco AI fine-tuned the earlier `RadixArk/Qwen4-35B-A3B-Dflash2` draft on long-context data. [Draft model card](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
 
 ```bash
-model_dir="$HOME/.omlx/models/qwen4-35b-oq6e-mtp"
+model_dir="$HOME/.quail/models/qwen4-35b-oq6e-mtp"
 .venv-mlx/bin/hf download mlx-community/Qwen4-35B-A3B-oQ6e-mtp \
   --revision 4d0d781bd280aa98bddad170406e1837d10f01ce --local-dir "$model_dir"
 .venv-mlx/bin/hf download Qwen/Qwen4-35B-A3B --include 'tokenizer-compat/*' \
   --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 --local-dir "$model_dir"
 .venv-mlx/bin/hf download incoai/Qwen4-35B-A3B-DFlash2 \
   --revision c5a9152602aa9af9165e518f1df3aa09688217fe \
-  --local-dir "$HOME/.omlx/drafts/qwen4-35b-dflash2"
+  --local-dir "$HOME/.quail/drafts/qwen4-35b-dflash2"
 test -s "$model_dir/tokenizer-compat/tokenizer.json"
 ```
 
@@ -46,15 +80,15 @@ test -s "$model_dir/tokenizer-compat/tokenizer.json"
 
 ```bash
 .venv-mlx/bin/hf download thinkingmachines/Inkling-2-Mini \
-  --local-dir "$HOME/.omlx/models/inkling-2-mini-native"
+  --local-dir "$HOME/.quail/models/inkling-2-mini-native"
 .venv-mlx/bin/hf download incoai/Inkling-2-Mini-DFlash2 \
-  --local-dir "$HOME/.omlx/drafts/inkling-2-mini-dflash2"
+  --local-dir "$HOME/.quail/drafts/inkling-2-mini-dflash2"
 tools/bench --model inkling-2-mini-native --check
 ```
 
 Each bundled model specifies its own draft. Set `QUAIL_SPLASH_DRAFT_MODEL` only for a custom draft.
 
-## Option A. Run Splash directly (recommended)
+## Install native Splash
 
 Quail needs the engine and Python modules from the same Splash 1.8.0 installation. [Splash 1.8.0 release](https://github.com/incoai/splash/releases/tag/1.8.0)
 
@@ -63,57 +97,16 @@ brew install incoai/tap/splash
 tools/bench --check
 ```
 
-If Homebrew supplies another version, use the linked 1.8.0 release and set `QUAIL_SPLASH_ROOT` to the directory containing `engine/`, `python/`, `install/`, and `server/`. Use the configuration below, or copy the [complete SQL example](#run-the-sql-examples).
-
-```python
-import quail
-
-config = quail.EngineConfig(
-    backend="splash", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
-)
-```
-
-## Option B. Use an oMLX HTTP server
-
-Use a running oMLX server. Quail checks the advertised model ID before sending prompts. [oMLX installation](https://github.com/jundot/omlx#install)
-
-```bash
-tools/bench omlx --check
-tools/bench omlx --base-url http://127.0.0.1:8000
-```
-
-Quail checks `/v1/models` at startup and sends each prompt to `/v1/completions`.
-
-```python
-import quail
-
-config = quail.EngineConfig(
-    backend="omlx", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
-)
-```
-
-| Variable | Default and behavior |
-| --- | --- |
-| `QUAIL_OMLX_BASE_URL` | Uses `server.host` and `server.port` from the oMLX data directory’s `settings.json`, defaulting to `http://127.0.0.1:8000`. Wildcard bind addresses resolve to loopback. A trailing `/v1` is accepted. |
-| `QUAIL_OMLX_API_KEY` | Optional bearer token. When unset, Quail uses `auth.api_key` from the same settings file only if the URL matches the configured scheme, host and port. |
-| `QUAIL_OMLX_MODEL` | Overrides the model ID sent to the server. An empty or unset value uses the Quail spec name. The server model must use the tokenizer and prompt format in the spec. |
-| `QUAIL_OMLX_MAX_CONCURRENCY` | Defaults to the device profile’s concurrency (8 on the M5 Pro, fallback 4). Controls HTTP workers. The server sets its own decoding limit. |
-
-Quail sets the HTTP timeout to 120 seconds with a 5-second connect timeout. Both are fixed in the [oMLX backend](https://github.com/xdanny/quail-mlx/blob/822f746cb7642edcbfa03468a2ea3de838f612f6/quail/baselines/omlx.py).
-
-Quail requests one boolean token and sets `logit_bias` for the allowed token IDs. The oMLX Splash adapter can drop the bias. On an invalid answer, Quail retries once if the prompt has the expected turn suffix. It asks for one word with an eight-token budget. A standalone `TRUE` or `FALSE` may include wrapping such as `Answer: **TRUE**`. A sentence containing either word fails validation. Direct Splash scores the tokens without generating a reply.
+If Homebrew supplies another version, use the linked 1.8.0 release and set `QUAIL_SPLASH_ROOT` to the directory containing `engine/`, `python/`, `install/`, and `server/`.
 
 ## Run the SQL examples
 
-Start a Python process with `.venv-mlx/bin/python`. The block creates two Arrow tables and runs five queries. Set `backend="omlx"` to use the HTTP server.
+Run the example with `.venv-server/bin/python` against a running Quail Server. Use a fresh server where the table names `tickets` and `policies` are free. The first AI query loads the model on the server.
 
 ```python
 import pyarrow as pa
 import quail
 
-config = quail.EngineConfig(
-    backend="splash", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
-)
 tickets = pa.table({
     "id": ["t1", "t2"],
     "body": ["Order A17 arrived broken. I want a refund.",
@@ -137,16 +130,14 @@ queries = [
            'Does this policy apply to the ticket? Ticket: {0} Policy: {1}',
            t.body, p.body))""",
 ]
-with quail.Session(config=config) as session:
+with quail.Session.connect() as session:
     session.register("tickets", tickets, id_col="id")
     session.register("policies", policies, id_col="id")
     for sql in queries:
-        result = session.sql(sql).run()
-        print(result.report)
-        print(result.collect().to_pylist())
+        print(session.sql(sql).collect().to_pylist())
 ```
 
-Both request backends support the five operations above and `AI.EXTRACT_SPAN`. Replace `AI.EXTRACT` with `AI.EXTRACT_SPAN` to get start and exclusive end character positions for each copied field. Qualify the document column (`t.body`) in extraction calls. Quail refuses `AI.SCORE` on these backends in v1.
+Native Splash supports all five operations and `AI.EXTRACT_SPAN`. Replace `AI.EXTRACT` with `AI.EXTRACT_SPAN` to get start and exclusive end character positions for each copied field. Qualify the document column (`t.body`) in extraction calls. Splash does not support `AI.SCORE`.
 
 When exploring a large table, limit the input **before** asking the model. An outer `LIMIT` after an AI filter can still require testing many rows to find enough matches.
 
@@ -158,14 +149,14 @@ WHERE AI.IF(PROMPT('Does the customer want a refund? {0}', s.body))
 
 ## Use another local checkpoint
 
-1. Put a compatible checkpoint in `~/.omlx/models/<name>/`. Use an MLX quantization of `Qwen/Qwen4-35B-A3B` that fits your Mac. For direct Splash, match the draft to the model family. `QUAIL_SPLASH_MODELS_DIR` changes the parent directory. `QUAIL_SPLASH_MODEL_DIR` selects an already prepared assembly.
+1. Put a compatible checkpoint in `~/.quail/models/<name>/`. Use an MLX quantization of `Qwen/Qwen4-35B-A3B` that fits your Mac. For direct Splash, match the draft to the model family. `QUAIL_SPLASH_MODELS_DIR` changes the parent directory. `QUAIL_SPLASH_MODEL_DIR` selects an already prepared assembly.
 2. Match a bundled spec or add `quail/specs/data/models/<name>.toml`. For another quantization of Qwen4, copy `qwen4-35b-oq6e-mtp.toml`. Set `name` to the filename stem, `hf_name` to the local path and `revision = ""`. Match the architecture, vocabulary, prompt turns and weight memory estimate to the checkpoint. The oQ6e spec uses `weight_precision = "fp8"` as a planning approximation. [Model specs](https://github.com/xdanny/quail-mlx/tree/822f746cb7642edcbfa03468a2ea3de838f612f6/quail/specs/data/models)
 3. Check `hf_name` for `tokenizer.json` or `tokenizer-compat/tokenizer.json`. The planner and backend share the selected checkpoint directory. With a prepared Splash assembly, both can also read its `tokenizer/` directory. For HTTP, set `QUAIL_OMLX_MODEL` if the server advertises a different ID.
 4. Restart Python, use `model="<name>"` in the example and run it against the two tickets.
 
-## Benchmark locally
+## Benchmark in one process
 
-Run one command at a time. The launcher selects the MLX environment without vLLM, Torch, Modal or quail-b for synthetic tickets.
+Stop Quail Server before opening the same checkpoint in a separate process. The launcher selects the MLX environment without vLLM, Torch, Modal or quail-b for synthetic tickets.
 
 ```bash
 tools/bench --check
@@ -175,11 +166,11 @@ tools/bench splash --rows 24 --lanes 8 --kv auto
 tools/bench omlx --rows 24 --lanes 8
 ```
 
-On macOS, when `lsof` can see another process holding the selected checkpoint shards, the native check prints a warning and the benchmark refuses to start a second copy. Check other models and available memory separately.
+On macOS, when `lsof` can see another process holding the selected checkpoint shards, the native check prints a warning and both Quail Server and the local benchmark refuse to load a second copy. Check other models and available memory separately.
 
-Add `--plan-only` to check both queries without contacting the server or starting Splash. Each run prints warmup and measurement times separately. The filter and summary share ticket text within each pass. Compare the measurement lines and check filter disagreements and cached tokens. Splash benchmarks default to `QUAIL_SPLASH_MAX_CACHE_DISK=0` to avoid reuse across runs.
+For in-process runs, `--plan-only` checks both queries offline. Each run prints warmup and measurement times separately. The filter and summary share ticket text within each pass. Compare the measurement lines and check filter disagreements and cached tokens. In-process Splash benchmarks default to `QUAIL_SPLASH_MAX_CACHE_DISK=0` to avoid reuse across runs.
 
-For quail-b, use `tools/bench --query IMDB-4 --sf 0.1` or select `omlx`. The launcher adds the benchmark dependency group, which requires access to the private quail-b repository. Supply `--data-dir` to use local Parquet files. The runner saves results under `results/quailb/` unless you pass `--output-dir`.
+For quail-b, use `tools/bench splash --query IMDB-4 --sf 0.1`. The quail-b runner uses a local session to collect operator answers for scoring. The Flight benchmark runs synthetic SQL. The launcher adds the benchmark dependency group, which requires access to the private quail-b repository. Supply `--data-dir` to use local Parquet files. The runner saves results under `results/quailb/` unless you pass `--output-dir`.
 
 ## How Splash runs a query
 
@@ -197,7 +188,7 @@ Set variables before starting the Python process. The table shows the M5 Pro def
 | Variable | Default | Values and effect |
 | --- | --- | --- |
 | `QUAIL_SPLASH_ROOT` | `splash` on PATH, then Homebrew | Path to the protocol-18 Splash installation. |
-| `QUAIL_MLX_MODELS_DIR` | Configured model directories | Parent directory of the source checkpoints for both modes. |
+| `QUAIL_MLX_MODELS_DIR` | `~/.quail/models` for native Splash | Parent directory of the source checkpoints for both modes. |
 | `QUAIL_SPLASH_MODELS_DIR` | Unset | Override the shared directory for native Splash only. |
 | `QUAIL_SPLASH_MODEL_DIR` | Unset | Path to a prepared Splash assembly resolving directly under `.resolved/`, with `model.json`. Skips `install.local` and draft selection. |
 | `QUAIL_SPLASH_DRAFT_MODEL` | Model spec’s `mlx_draft` in the matching drafts directory if present | A local draft directory adds `--draft-model`. Empty, `off`, or `none` omits the explicit flag. `install.local` still looks in the local Hugging Face cache for the family draft and fails if it finds none. |
@@ -212,7 +203,7 @@ Set variables before starting the Python process. The table shows the M5 Pro def
 | `QUAIL_SPLASH_CACHE_HISTORY_SPACING` | `8192` | Positive integer in tokens. Values below 4096 become 4096. Passed only when persistent caching is on. |
 | `QUAIL_SPLASH_HEAD_TOKENS` | `1` | `1` or `true` enables document-boundary checkpoints. `0` or `false` sends a zero head length. |
 
-### Measured query times
+### Earlier in-process measurements
 
 The benchmark ran six queries on the same frozen set of 24 `tau2-bench` trace windows, using Qwen4 oQ6e and DFlash2 on an M5 Pro with 64 GB. Extraction used 16 windows and asked for two fields per window. The first query started with a cold prefix cache. Times below exclude engine startup. [Published benchmark and per-query results](https://github.com/xdanny/quail-mlx/pull/2#issuecomment-7629642387)
 
@@ -237,6 +228,36 @@ export QUAIL_SPLASH_KV_FORMAT=bf16
 export QUAIL_SPLASH_CACHED_STATES=exact
 unset QUAIL_SPLASH_MAX_CONTEXT
 ```
+
+## Optional compatibility with a running oMLX server
+
+Skip the HTTP adapter when using native Splash. If another application already runs oMLX, the existing `omlx` backend can share its model. Quail checks the advertised model ID before sending prompts. [oMLX installation](https://github.com/jundot/omlx#install)
+
+```bash
+tools/bench omlx --check
+tools/bench omlx --base-url http://127.0.0.1:8000
+```
+
+The HTTP backend checks `/v1/models` at engine startup and sends each prompt to `/v1/completions`.
+
+```python
+import quail
+
+config = quail.EngineConfig(
+    backend="omlx", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
+)
+```
+
+| Variable | Default and behavior |
+| --- | --- |
+| `QUAIL_OMLX_BASE_URL` | Uses `server.host` and `server.port` from the oMLX data directory’s `settings.json`, defaulting to `http://127.0.0.1:8000`. Wildcard bind addresses resolve to loopback. A trailing `/v1` is accepted. |
+| `QUAIL_OMLX_API_KEY` | Optional bearer token. When unset, Quail uses `auth.api_key` from the same settings file only if the URL matches the configured scheme, host and port. |
+| `QUAIL_OMLX_MODEL` | Overrides the model ID sent to the server. An empty or unset value uses the Quail spec name. The server model must use the tokenizer and prompt format in the spec. |
+| `QUAIL_OMLX_MAX_CONCURRENCY` | Defaults to the device profile’s concurrency (8 on the M5 Pro, fallback 4). Controls HTTP workers. The server sets its own decoding limit. |
+
+Quail sets the HTTP timeout to 120 seconds with a 5-second connect timeout. Both are fixed in the [oMLX backend](https://github.com/xdanny/quail-mlx/blob/822f746cb7642edcbfa03468a2ea3de838f612f6/quail/baselines/omlx.py).
+
+Quail requests one boolean token and sets `logit_bias` for the allowed token IDs. The oMLX Splash adapter can drop the bias. On an invalid answer, Quail retries once if the prompt has the expected turn suffix. It asks for one word with an eight-token budget. A standalone `TRUE` or `FALSE` may include wrapping such as `Answer: **TRUE**`. A sentence containing either word fails validation. Direct Splash scores the tokens without generating a reply.
 
 ## Troubleshooting
 

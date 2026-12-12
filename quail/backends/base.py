@@ -41,6 +41,16 @@ class ModelExecution(Protocol):
     ) -> Any: ...
 
 
+class ModelWorker(Protocol):
+    """One server worker, reused until the server closes or replaces it."""
+
+    def boot(self, setup: dict) -> dict: ...
+
+    def serve(self, payload, graph, end, wanted, hinted) -> None: ...
+
+    def close(self) -> None: ...
+
+
 class ModelBackend(Protocol):
     """Execution factory for one model backend; Rust's planner plans for it.
 
@@ -72,6 +82,10 @@ class ModelBackend(Protocol):
         device: DeviceSpec,
         gpus: int,
     ) -> SupportResult: ...
+
+    def create_worker(self, gpu_index: int, registry) -> ModelWorker:
+        """Create a worker for stages dispatched by Quail Server."""
+        ...
 
     def start(self, context: GpuContext) -> ModelExecution: ...
 

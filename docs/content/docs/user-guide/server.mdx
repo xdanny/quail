@@ -9,16 +9,19 @@ with the query ID and read the saved rows.
 
 ## Start the server
 
-Install Quail on a machine with a
-[supported GPU](/docs/user-guide/models), then start one server:
+From the checkout, choose one server command for your machine. The launchers build the selected environment with `uv`.
+
+| Machine | Command |
+| --- | --- |
+| Apple Silicon with [native Splash](/docs/user-guide/apple-silicon-mlx) | `tools/serve splash --lanes 8 --kv auto` |
+| NVIDIA H100 with CUDA | `tools/serve cuda --device h100-sxm` |
+
+Both servers listen on `127.0.0.1:50051` by default. Run `tools/bench server --plan-only` from a second terminal to check connectivity and SQL planning without loading weights. Use `tools/bench server --rows 24` to run the queries.
+
+If you installed Quail directly, the underlying server command takes explicit model and device names. For example, on a Mac with Splash installed, run
 
 ```bash
-uv pip install "quail-engine[cuda]"
-quail-server --model qwen3-4b-fp8 --device h100-sxm
-```
-
-```text title="Server output"
-Quail Server: qwen3-4b-fp8 on h100-sxm, at 127.0.0.1:50051
+quail-server --backend splash --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
 
 The server may print a Hugging Face download progress bar before the
@@ -38,7 +41,7 @@ Later queries reuse the loaded model.
 
 ## Connect a Python client
 
-Pass the server address as `endpoint`. The client uploads each registered
+`Session.connect()` reads the server configuration. The client uploads each registered
 table and sends SQL to the server over Arrow Flight, a gRPC protocol for
 moving Arrow tables between processes.
 
@@ -51,12 +54,8 @@ reviews = pa.table({
     "body": ["The ending was excellent.", "I liked the soundtrack."],
 })
 provider = quail.DocumentProvider.from_table(reviews, id_col="id")
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
 
-with quail.Session(
-    config=config,
-    endpoint="grpc://127.0.0.1:50051",
-) as session:
+with quail.Session.connect("grpc://127.0.0.1:50051") as session:
     session.register("reviews", provider)
     query = session.sql("""
         SELECT r.id
@@ -71,8 +70,8 @@ PyArrow table. Use the returned `rows` as you would use rows from a local
 session.
 
 The server uses the model, device, GPU count, and backend from its startup
-command. The client still passes `EngineConfig` because local and remote
-sessions share one API.
+command. Clients can still pass `quail.Session(config, endpoint=...)` when
+connecting to an older server without the `config` action.
 
 ## Submit a query without waiting
 
@@ -111,10 +110,7 @@ server already has the query and finished rows, so the new client does not
 register the table again.
 
 ```python
-with quail.Session(
-    config=config,
-    endpoint="grpc://127.0.0.1:50051",
-) as session:
+with quail.Session.connect("grpc://127.0.0.1:50051") as session:
     saved = session.get_run("ending-reviews-001")
     rows = saved.result().collect()
 ```
@@ -145,7 +141,8 @@ no time limit when `timeout_s` is omitted. `run.result()` raises
 ## Wait for another query
 
 The server runs one query at a time. Other queries wait in submission
-order. `run.status()` returns `queued` while a query waits.
+order. `run.status()` returns `queued` while a query waits. Within each query,
+Splash can process several prompts concurrently. The server sets the limit with `--lanes`.
 
 ## Restart the server
 

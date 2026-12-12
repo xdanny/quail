@@ -857,7 +857,7 @@ def test_splash_benchmark_plans_without_cuda_or_modal(monkeypatch, capsys):
     for package in ("vllm", "torch", "modal"):
         monkeypatch.setitem(sys.modules, package, None)
     monkeypatch.setattr(
-        "quail.api.session.resolve_model_path", lambda *a, **kw: TOKENIZER
+        "quail.specs.mlx.resolve_model_path", lambda *a, **kw: TOKENIZER
     )
     monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "4")
     monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "auto")
@@ -896,15 +896,14 @@ def test_splash_plans_with_the_selected_checkpoint_or_assembly(tmp_path, monkeyp
 
 def test_benchmark_refuses_a_second_copy_before_loading_weights(tmp_path, monkeypatch):
     from bench import __main__ as benchmark
-    from bench import mlx
 
     target = tmp_path / MODEL
     target.mkdir()
     (target / "weights.safetensors").touch()
-    monkeypatch.setattr(mlx.sys, "platform", "darwin")
-    monkeypatch.setattr(mlx.shutil, "which", lambda _: "lsof")
+    monkeypatch.setattr(splash.sys, "platform", "darwin")
+    monkeypatch.setattr(splash.shutil, "which", lambda _: "lsof")
     monkeypatch.setattr(
-        mlx.subprocess, "run",
+        splash.subprocess, "run",
         lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=b"777"),
     )
     monkeypatch.setattr(
@@ -912,3 +911,26 @@ def test_benchmark_refuses_a_second_copy_before_loading_weights(tmp_path, monkey
     )
     with pytest.raises(SystemExit, match="Another process"):
         benchmark.main()
+
+
+def test_splash_uses_quail_files_without_reading_omlx_settings(tmp_path, monkeypatch):
+    from quail.specs.mlx import draft_directory, model_directory
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("QUAIL_SPLASH_MODEL_DIR", "QUAIL_MLX_MODELS_DIR",
+                 "QUAIL_SPLASH_MODELS_DIR", "QUAIL_SPLASH_DRAFT_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OMLX_BASE_PATH", str(tmp_path / ".omlx"))
+    old = tmp_path / ".omlx/models" / MODEL
+    old.mkdir(parents=True)
+    (tmp_path / ".omlx/settings.json").write_text("unreadable")
+    assert model_directory(MODELS[MODEL], "splash") == old
+    source = tmp_path / ".quail/models" / MODEL
+    source.parent.mkdir(parents=True)
+    source.symlink_to(TOKENIZER, target_is_directory=True)
+    draft = tmp_path / ".quail/drafts" / MODELS[MODEL].mlx_draft
+    draft.mkdir(parents=True)
+    assert model_directory(MODELS[MODEL], "splash") == source
+    assert draft_directory(MODELS[MODEL], source) == draft
+    with quail.Session(CONFIG) as session:
+        assert session.tokenizer_file == str(TOKENIZER / "tokenizer.json")

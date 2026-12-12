@@ -107,6 +107,10 @@ class ServerClient:
         """Close the connection."""
         self._flight.close()
 
+    def config(self) -> dict:
+        """Return the engine configuration chosen by the server."""
+        return json.loads(self._act("config", ""))
+
     def _act(self, name: str, body) -> bytes:
         text = body if isinstance(body, str) else json.dumps(body)
         answer, = self._flight.do_action(

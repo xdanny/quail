@@ -20,6 +20,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from quail.common.tokens import documents_from_table
 from quail.execution.finished import finished_table, first_rows, reporting
 from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.execution.rows import Rows
@@ -28,6 +29,21 @@ from quail.execution.types import output_table
 from quail.physical import PhysicalGraph, PortRef, Scan, ValueType
 
 _HINT_SECONDS = 0.005
+
+
+_PAYLOAD_TABLES = ("documents", "texts", "columns", "source_rows")
+
+
+def payload_tables(tables: dict) -> dict:
+    """Return the documents, texts, and columns of ``region_tables``' tables."""
+    payload = {name: {} for name in _PAYLOAD_TABLES}
+    for name, table in tables.items():
+        kind, alias = name.split(":", 1)
+        payload[kind][alias] = (
+            documents_from_table(table) if kind == "documents"
+            else table.column("text") if kind == "texts"
+            else table.column("row") if kind == "source_rows" else table)
+    return payload
 
 
 class ServedHint:

@@ -33,8 +33,7 @@ from quail.baselines.splash_constraints import (
     LabelTrieMaskProvider,
 )
 from quail.specs import SupportResult
-from quail.specs.files import tokenizer_file_in
-from quail.specs.mlx import draft_directory, model_directory
+from quail.specs.mlx import draft_directory, model_directory, model_tokenizer_file
 
 
 def splash_root():
@@ -632,15 +631,27 @@ class PreparedModel:
     target: Path
 
 
+def busy_checkpoint(spec, assembly=None):
+    """Check the selected weight shards before starting another Metal engine."""
+    if sys.platform != "darwin" or not shutil.which("lsof"):
+        return None
+    assembly = assembly or _setting("MODEL_DIR", "")
+    target = (Path(assembly).expanduser() / "target" if assembly
+              else model_directory(spec, "splash"))
+    shards = sorted(path.resolve() for path in target.glob("*.safetensors"))
+    if shards and subprocess.run(["lsof", "-t", *shards], capture_output=True).stdout:
+        return (f"Another process has {spec.name} open. Unload the model "
+                "before starting another engine or connect to its Quail Server.")
+    return None
+
+
 def prepare_model(spec, resources):
     root = splash_root()
     native_modules(root)
     target = model_directory(spec, "splash")
     directory = _model_directory(root, target, spec)
     assembly, record = _hold(directory, resources)
-    path = Path(tokenizer_file_in(target))
-    if not path.is_file():
-        path = Path(tokenizer_file_in(assembly / "tokenizer"))
+    path = Path(model_tokenizer_file(spec, "splash"))
     return PreparedModel(root, assembly, record, path, target)
 
 
@@ -667,6 +678,8 @@ class SplashEngine:
         limit = opts["limit"]
         with ExitStack() as owned:
             model = prepare_model(spec, owned)
+            if reason := busy_checkpoint(spec, model.assembly):
+                raise RuntimeError(reason)
             wire, native = native_modules(model.root)
             tokenizer = Tokenizer(str(model.tokenizer))
             config = model.target / "generation_config.json"

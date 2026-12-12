@@ -148,10 +148,10 @@ measurement.
 
 ## Run on Quail Server
 
-Pass `endpoint` to submit queries to
-[Quail Server](/docs/user-guide/server). Set `endpoint` to the server's
-address when you create the session. For example, use
-`grpc://127.0.0.1:50051` for a server on the same computer.
+Use `quail.Session.connect()` to submit queries to
+[Quail Server](/docs/user-guide/server) at `grpc://127.0.0.1:50051`.
+Pass another Flight address to connect to a different server.
+The server supplies the model, device and backend.
 
 `sql()` returns a [`RemoteQuery`](/docs/user-guide/server#submit-a-query),
 which represents a query on Quail Server. The server keeps an accepted

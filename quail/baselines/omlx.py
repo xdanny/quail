@@ -15,11 +15,10 @@ from gigatoken import Tokenizer
 
 from quail.backends.hardware import mlx_support
 from quail.baselines.request import RequestBackend
-from quail.specs.files import resolve_model_path, tokenizer_file_in
-from quail.specs.mlx import omlx_settings, tokenizer_source
+from quail.specs.mlx import model_tokenizer_file, omlx_settings
 
 
-def _connection():
+def connection():
     settings = omlx_settings()
     server = settings.get("server", {})
     host = server.get("host", "127.0.0.1")
@@ -29,6 +28,8 @@ def _connection():
         host = f"[{host}]"
     configured = httpx.URL(f"http://{host}:{server.get('port', 8000)}")
     url = httpx.URL(os.environ.get("QUAIL_OMLX_BASE_URL", str(configured)))
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError("The oMLX URL needs http:// or https:// and a host")
     key = os.environ.get("QUAIL_OMLX_API_KEY")
     if key is None and (url.scheme, url.host, url.port) == (
         configured.scheme,
@@ -186,10 +187,14 @@ class OmlxClient:
 
 def check_model(http, model):
     response = http.get("/v1/models").raise_for_status()
-    if not any(item.get("id") == model for item in response.json()["data"]):
+    body = response.json()
+    models = body.get("data") if isinstance(body, dict) else None
+    ids = [item["id"] for item in models or ()
+           if isinstance(item, dict) and item.get("id")]
+    if model not in ids:
         raise ValueError(
-            f"oMLX does not advertise {model!r}. Check QUAIL_OMLX_BASE_URL "
-            "or set QUAIL_OMLX_MODEL to the matching server ID."
+            f"oMLX does not advertise {model!r}. Available model IDs are {ids}. "
+            "Check QUAIL_OMLX_BASE_URL or set QUAIL_OMLX_MODEL to a matching ID."
         )
 
 
@@ -220,17 +225,14 @@ class OmlxEngine:
         return mlx_support(model, device, gpus, "oMLX")
 
     def boot(self, spec, allowed_ids, *, device, resources):
-        directory = resolve_model_path(
-            tokenizer_source(spec, self.kind), spec.revision, include_weights=False
-        )
-        tokenizer = Tokenizer(tokenizer_file_in(directory))
+        tokenizer = Tokenizer(model_tokenizer_file(spec, self.kind))
         workers = http_workers(device)
         turn_end = re.match(r"<[^>]+>", spec.turn_suffix)
         stop = [turn_end.group()] if turn_end else []
         if spec.arch == "inkling2_loop":
             stop.append("<|content_model_end_sampling|>")
         client = OmlxClient(
-            _connection(),
+            connection(),
             tokenizer,
             server_model(spec),
             stop,

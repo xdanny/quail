@@ -72,10 +72,12 @@ def server(monkeypatch):
         )
 
     monkeypatch.setitem(sys.modules, "torch", None)
-    monkeypatch.setattr(omlx, "resolve_model_path", lambda *a, **kw: TOKENIZER)
+    monkeypatch.setattr(
+        "quail.specs.mlx.resolve_model_path", lambda *a, **kw: TOKENIZER
+    )
     monkeypatch.setattr(
         omlx,
-        "_connection",
+        "connection",
         lambda: httpx.Client(
             base_url="http://test", transport=httpx.MockTransport(respond)
         ),
@@ -261,9 +263,7 @@ def test_boolean_retry_recovers_standalone_and_rejects_negated_prose():
         stack.callback(client.close)
         base_prompt = "Question?" + suffix
         prompt = {"prompt_token_ids": tokenizer.encode(base_prompt).tolist()}
-        params = dict(
-            client.decode_params(1), allowed_token_ids=(true_id, false_id)
-        )
+        params = dict(client.decode_params(1), allowed_token_ids=(true_id, false_id))
         out = client.generate([prompt], params)[0]
         assert out.outputs[0].token_ids == [false_id]
         assert out.num_requests == 2
@@ -294,14 +294,14 @@ def test_local_settings_and_environment_select_the_server(tmp_path, monkeypatch)
             }
         )
     )
-    with omlx._connection() as http:
+    with omlx.connection() as http:
         assert str(http.base_url).rstrip("/") == "http://127.0.0.1:8910"
         assert http.headers["Authorization"] == "Bearer test-key"
     monkeypatch.setenv("QUAIL_OMLX_BASE_URL", "http://test/v1")
-    with omlx._connection() as http:
+    with omlx.connection() as http:
         assert "Authorization" not in http.headers
     monkeypatch.setenv("QUAIL_OMLX_API_KEY", "override")
-    with omlx._connection() as http:
+    with omlx.connection() as http:
         assert http.base_url.host == "test" and http.base_url.path == "/"
         assert http.headers["Authorization"] == "Bearer override"
 
@@ -310,9 +310,6 @@ def test_local_benchmark_reuses_http_without_modal(server, monkeypatch, capsys):
     from bench import __main__ as benchmark
 
     _, requests = server
-    monkeypatch.setattr(
-        "quail.api.session.resolve_model_path", lambda *a, **kw: TOKENIZER
-    )
     monkeypatch.setitem(sys.modules, "modal", None)
     monkeypatch.setitem(sys.modules, "vllm", None)
     monkeypatch.setattr(sys, "argv", ["bench", "omlx", "--rows", "2"])
@@ -339,7 +336,7 @@ def test_moved_model_directory_supplies_both_planner_and_http(tmp_path, monkeypa
     monkeypatch.setenv("OMLX_BASE_PATH", str(home))
     monkeypatch.delenv("QUAIL_MLX_MODELS_DIR", raising=False)
     monkeypatch.delenv("QUAIL_OMLX_BASE_URL", raising=False)
-    with omlx._connection() as http:
+    with omlx.connection() as http:
         assert http.base_url.port == 8942
     with quail.Session(CONFIG) as session:
         assert session.tokenizer_file == str(target.resolve() / "tokenizer.json")
@@ -355,3 +352,20 @@ def test_a_different_server_model_fails_before_generation(server, monkeypatch):
     with pytest.raises(RuntimeError, match="does not advertise"):
         session.sql(FILTER_SQL).collect()
     assert not requests
+
+
+def test_a_missing_relative_omlx_directory_stays_local(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OMLX_BASE_PATH", "custom")
+    monkeypatch.delenv("QUAIL_MLX_MODELS_DIR", raising=False)
+    home = tmp_path / "custom"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({"model": {"model_dirs": ["new"]}}))
+    with pytest.raises(FileNotFoundError, match=str(home / "new" / MODEL)):
+        quail.Session(CONFIG)
+
+
+def test_an_invalid_omlx_url_fails_before_sending_a_request(monkeypatch):
+    monkeypatch.setenv("QUAIL_OMLX_BASE_URL", "127.0.0.1:8000")
+    with pytest.raises(ValueError, match="http://"):
+        omlx.connection()

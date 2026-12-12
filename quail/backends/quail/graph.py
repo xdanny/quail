@@ -10,7 +10,6 @@ from quail.backends.quail.executor.images import RegionImages
 from quail.backends.quail.executor.memory import memory_report
 from quail.backends.quail.retention import apply_retention
 from quail.common.pairs import columns_key
-from quail.common.tokens import documents_from_table
 from quail.execution.metrics import NodeResult
 from quail.execution.runner import (
     ExecutionContext,
@@ -125,21 +124,6 @@ def execution_measurements(context: ExecutionContext) -> dict:
         },
         "memory": memory_report(gpu),
     }
-
-
-_PAYLOAD_TABLES = ("documents", "texts", "columns", "source_rows")
-
-
-def payload_tables(tables: dict) -> dict:
-    """Return the documents, texts, and columns of ``region_tables``' tables."""
-    payload = {name: {} for name in _PAYLOAD_TABLES}
-    for name, table in tables.items():
-        kind, alias = name.split(":", 1)
-        payload[kind][alias] = (
-            documents_from_table(table) if kind == "documents"
-            else table.column("text") if kind == "texts"
-            else table.column("row") if kind == "source_rows" else table)
-    return payload
 
 
 def serve_region(state, payload, graph: PhysicalGraph, end, wanted,

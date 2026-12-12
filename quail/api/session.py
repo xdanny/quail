@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import closing
 
 import _quail_native
 
@@ -16,8 +17,8 @@ from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
 from quail.physical.plan import Refusal, RefusalError
-from quail.specs.files import resolve_model_path, tokenizer_file_in
-from quail.specs.mlx import tokenizer_source
+from quail.specs.files import tokenizer_file_in
+from quail.specs.mlx import model_tokenizer_file
 
 
 class Session:
@@ -73,6 +74,15 @@ class Session:
         else:
             self.datafusion = _quail_native.DataFusionContext()
             _ = self.tokenizer
+
+    @classmethod
+    def connect(cls, endpoint: str = "grpc://127.0.0.1:50051") -> Session:
+        """Connect to Quail Server using its model, device and backend."""
+        from quail.remote.client import ServerClient
+
+        with closing(ServerClient(endpoint)) as client:
+            config = EngineConfig(**client.config())
+        return cls(config, endpoint=endpoint)
 
     @property
     def endpoint(self) -> str | None:
@@ -198,10 +208,9 @@ class Session:
     @property
     def tokenizer_file(self) -> str:
         """Return the path of the model's ``tokenizer.json``."""
-        directory = self._tokenizer_directory or resolve_model_path(
-            tokenizer_source(self.model, self.config.backend),
-            self.model.revision, include_weights=False)
-        return tokenizer_file_in(directory)
+        if self._tokenizer_directory:
+            return tokenizer_file_in(self._tokenizer_directory)
+        return model_tokenizer_file(self.model, self.config.backend)
 
     @property
     def planner(self):
