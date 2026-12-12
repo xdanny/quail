@@ -46,7 +46,7 @@ def test_request_backends_plan_validate_and_execute(monkeypatch):
     registry = built_in_registry()
     assert set(registry.backends) == {
         "quail", "stock_vllm", "pipelined_vllm", "shuffled_vllm", "ngram_vllm",
-        "dumb_vllm", "omlx", "splash"}
+        "dumb_vllm", "splash"}
 
     for backend_name in ("stock_vllm", "pipelined_vllm"):
         session = _session(backend_name, documents=DOCS)
@@ -166,7 +166,7 @@ def test_a_request_backend_owns_its_engine_from_boot_to_release(monkeypatch):
     engine = context.runtime_state["engine"]
     assert len(adapter.live) == 1
     assert engine.prepared_boot["kind"] == "cold"
-    monkeypatch.setattr("quail.baselines.request.execute_request_graph",
+    monkeypatch.setattr("quail.backends.request.backend.execute_request_graph",
                         lambda context, backend, settings, boot: boot["kind"])
     assert backend.execute_request(context) == "cold"
     assert backend.execute_request(context) == "warm"
@@ -206,7 +206,7 @@ class _MapClient:
 
     def run_extract_fields(self, sampling_params, body_ids, tail_ids, *,
                            answer_tokens, body_texts=None, tail_texts=None):
-        from quail.baselines.request_scheduling import run_extract_fields
+        from quail.backends.request.scheduling import run_extract_fields
 
         return run_extract_fields(self, sampling_params, body_ids, tail_ids,
                                   CAPACITY["kv_cache_size_tokens"],

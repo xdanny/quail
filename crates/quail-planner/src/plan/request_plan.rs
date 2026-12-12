@@ -12,7 +12,7 @@ use crate::operators::{Operators, SemanticColumn};
 use crate::plan::graph::has_label;
 use crate::plan::request_order::request_order;
 use crate::plan::results::limit_node;
-use crate::plan::validation::columns_above_joins;
+use crate::plan::validation::{columns_above_joins, has_score};
 use crate::pricing::search::label_calls;
 use crate::prompts::lowering::answer_ids;
 use crate::prompts::{join_label, prompt_layout, render_join_frame};
@@ -207,6 +207,20 @@ fn refusal(
     decides: bool,
 ) -> Result<Option<Refusal>, CompileError> {
     let backend = &settings.backend_name;
+    if has_score(found) {
+        return Ok(refuse(
+            format!("AI.SCORE runs on the Quail backend only, not {backend}"),
+            "score_needs_quail_backend".into(),
+            "backends",
+        ));
+    }
+    if !found.sae_features.is_empty() || context.model.has_sae() {
+        return Ok(refuse(
+            format!("AI.SAE_FEATURES runs on the Quail backend only, not {backend}"),
+            "sae_features_needs_quail_backend".into(),
+            "backends",
+        ));
+    }
     let tests = || found.column_filters.iter().flat_map(|(_, tests)| tests);
     if tests().any(|test| test.call.kind == "label" && test.labels.is_none()) {
         return Ok(refuse(

@@ -1,9 +1,11 @@
 name = "qwen4-35b-oq6e-mtp"
-mlx_draft = "qwen4-35b-dflash2"
-mlx_kv_formats = ["nvfp4", "int8", "bf16"]
+splash_draft = "qwen4-35b-dflash2"
+splash_kv_formats = ["nvfp4", "int8", "bf16"]
 base = "qwen4-35b-a3b-fp8"
 hf_name = "~/.quail/models/qwen4-35b-oq6e-mtp"
 revision = ""
+vision_tower = false
+vision_mem_bytes = 0
 w_mem_bytes = 40_569_699_104
 # FP8 is Quail's nearest planning precision to oQ6.
 weight_precision = "fp8"

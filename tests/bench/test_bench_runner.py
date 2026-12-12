@@ -330,7 +330,7 @@ def test_stock_vllm_reports_extractions_and_maps_with_their_pieces(tmp_path):
     assert pieces["maps"][0]["tail"][-1] == _token_ids(":")[-1]
 
 
-def test_benchmark_results_and_scoring(tmp_path):
+def test_benchmark_results_and_scoring(tmp_path, monkeypatch):
     with _session(tmp_path) as sess:
         quail_result = _run(_query(sess), [1, 0])
     output = run_output(quail_result, SPEC.info, CORPUS)
@@ -370,6 +370,43 @@ def test_benchmark_results_and_scoring(tmp_path):
     measured = token_metrics(SPEC, output, CORPUS, stores)
     assert measured["minimum_tokens"] > 0
     assert measured["regret_tokens"] == 2000 - measured["minimum_tokens"]
+
+    from contextlib import ExitStack
+
+    from helpers.splash_oracle import install_oracle
+
+    from quail.api.execute import _BACKEND_STATE
+
+    oracle = Oracle(
+        filters=lambda alias, document, position: document == 0,
+        joins=lambda node, assignment: assignment["a"] == 0,
+    )
+    install_oracle(tmp_path, monkeypatch, tables=CORPUS, oracle=oracle)
+    splash_config = EngineConfig(
+        model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
+    )
+    with ExitStack() as stack:
+        stack.callback(_BACKEND_STATE.close)
+        sess = stack.enter_context(quail.Session(splash_config))
+        for name in CORPUS:
+            sess.register(name, DocumentProvider.from_parquet(
+                str(tmp_path / f"{name}.parquet"), id_col="id"))
+        query = _query(sess)
+        result = query.run()
+        splash_output = run_output(result, SPEC.info, CORPUS)
+        splash_output.prompt_pieces = prompt_pieces(query, SPEC.info,
+                                                    join_anchors(result))
+        splash_tokenizer = sess.tokenizer_file
+    assert splash_output.rows.to_pydict() == {"r": ["r0"], "a": ["a0"]}
+    assert evaluate(SPEC, splash_output, _truth(), CORPUS)["answer_accuracy"][
+        "accuracy"
+    ] == 1.0
+    assert splash_output.prompt_pieces["tokenizer"] == splash_tokenizer
+    splash_measured = token_metrics(SPEC, splash_output, CORPUS)
+    assert splash_measured["regret_approximate"] is False
+    assert splash_measured["regret_tokens"] == (
+        splash_measured["fresh_tokens"] - splash_measured["minimum_tokens"]
+    )
 
 
 def test_sec_queries_read_their_own_directory_as_engines_see_the_filings(tmp_path):

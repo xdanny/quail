@@ -9,7 +9,6 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "transformers==5.15.0",
     "huggingface-hub==1.28.0",
-    "httpx>=0.28,<1",
     "pyarrow==25.0.1",
     "numpy==2.3.5; sys_platform != 'emscripten' and sys_platform != 'win32'",
     "numpy==2.5.2; sys_platform == 'emscripten' or sys_platform == 'win32'",

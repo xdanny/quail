@@ -10,10 +10,9 @@ from typing import Any, Mapping
 import pyarrow as pa
 
 from quail.backends.base import GpuContext
-from quail.baselines.operators import (
+from quail.backends.request.operators import (
     allowed_members_by_anchor,
     answer_documents,
-    choose_documents,
     classification_rows,
     classify_documents,
     extract_fields,
@@ -26,7 +25,7 @@ from quail.baselines.operators import (
     text_value,
     token_list,
 )
-from quail.baselines.request_scheduling import (
+from quail.backends.request.scheduling import (
     NATIVE_COUNTERS,
     canvas_answer,
     run_join_grouped,
@@ -52,7 +51,10 @@ class RequestModelExecution:
         self.document_texts = settings.get("document_texts", {})
         self.pairs = {}
         true_ids = set(settings["true_ids"])
-        if hasattr(self.client, "score_options"):
+        if context.model.role == "decision":
+            self.sampling_params, self.read_answer = self.client.decision_readout(
+                settings["decision_offsets"])
+        elif hasattr(self.client, "score_options"):
             true = tuple(dict.fromkeys(settings["true_ids"]))
             false = tuple(dict.fromkeys(settings["false_ids"]))
             if not true or not false or set(true).intersection(false):
@@ -67,12 +69,6 @@ class RequestModelExecution:
             self.read_answer = text_answer
         else:
             self.read_answer = partial(true_bit, true_ids=true_ids)
-        self.decides = context.model.role == "decision"
-        if self.decides:
-            from quail.baselines.vllm_decision import decision_bit, pooling_params
-
-            self.sampling_params = pooling_params(settings["decision_offsets"])
-            self.read_answer = decision_bit
         self.capacity = settings["capacity"]
         self.filter_submission = settings["filter_submission"]
         self.join_submission = settings["join_submission"]
@@ -82,8 +78,6 @@ class RequestModelExecution:
     def _classify(self, spec, bodies) -> dict:
         if hasattr(self.client, "classify"):
             return self.client.classify(spec, bodies)
-        if self.decides:
-            return choose_documents(self.client, spec, bodies)
         return classify_documents(self.client, spec, bodies)
 
     def _join_submission(self, prefixes) -> str:
@@ -299,7 +293,7 @@ class RequestModelExecution:
             partners = tuple(
                 alias for alias in spec.aliases if alias != anchor
             )
-            labels = dict(spec.label_token_ids)
+            label_tokens = dict(spec.label_token_ids)
             frames = dict(spec.frame_token_ids)
             anchor_ids = alias_documents[anchor]
             preamble = token_list(node.preamble_token_ids)
@@ -335,7 +329,7 @@ class RequestModelExecution:
                 suffix = []
                 suffix_text = ""
                 for alias, document in zip(partners, member):
-                    suffix.extend(token_list(labels[alias]))
+                    suffix.extend(token_list(label_tokens[alias]))
                     suffix.extend(token_list(
                         self.documents[alias][document]
                     ))
@@ -373,7 +367,7 @@ class RequestModelExecution:
                     prefix_texts=prefix_texts,
                     suffix_texts=suffix_texts,
                 )
-                answers = [bool(answer) for answer in result["answers"]]
+                bits = [bool(answer) for answer in result["answers"]]
             else:
                 result = {
                     "wall": 0.0,
@@ -381,24 +375,24 @@ class RequestModelExecution:
                     "cached_tokens": 0,
                     "prompt_tokens": 0,
                 }
-                answers = []
+                bits = []
 
-            rows = []
+            pairs = []
             for anchor_index, anchor_id in enumerate(anchor_ids):
                 mine = (range(len(members)) if allowed is None
                         else allowed[anchor_index])
                 for member_index in mine:
                     by_alias = {anchor: anchor_id}
                     by_alias.update(zip(partners, members[member_index]))
-                    rows.append(tuple(by_alias[alias] for alias in spec.aliases))
+                    pairs.append(tuple(by_alias[alias] for alias in spec.aliases))
             outputs[f"join_answers:{spec.written_position}"] = join_answers(
                 spec,
-                rows,
-                answers,
+                pairs,
+                bits,
                 anchor,
                 partners,
             )
-            true_rows = [row for row, answer in zip(rows, answers) if answer]
+            true_rows = [row for row, answer in zip(pairs, bits) if answer]
             if spec.semantics == "full":
                 for alias_index, alias in enumerate(spec.aliases):
                     survivors[alias] = sorted({
@@ -420,7 +414,7 @@ class RequestModelExecution:
                 anchor=anchor,
                 partners=list(partners),
                 submission=submission,
-                pairs=len(rows),
+                pairs=len(pairs),
                 true_pairs=len(true_rows),
             ))
 
@@ -429,8 +423,8 @@ class RequestModelExecution:
         for spec in node.classifies:
             if spec.partner is None:
                 continue
-            answers = outputs[f"join_answers:{spec.join_written_position}"]
-            kept = answers.filter(answer_values(answers))
+            table = outputs[f"join_answers:{spec.join_written_position}"]
+            kept = table.filter(answer_values(table))
             pairs = list(zip(kept.column(spec.alias).to_pylist(),
                              kept.column(spec.partner).to_pylist()))
             note, partner_label = (

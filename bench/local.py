@@ -45,7 +45,7 @@ def run_tickets(session, num_rows, plan_only):
                 if plan_only:
                     print(query.explain())
                     continue
-                _measure(query, run, task, ids, session.endpoint)
+                _measure(query, run, task, ids, session)
         finally:
             if session.endpoint:
                 session.sql(f"DROP TABLE {name}").collect()
@@ -53,25 +53,41 @@ def run_tickets(session, num_rows, plan_only):
             return
 
 
-def _measure(query, run, task, ids, endpoint):
+def _measure(query, run, task, ids, session):
     start = perf_counter()
-    if endpoint:
+    if session.endpoint:
         submitted = query.submit()
         result = submitted.result()
     else:
         result = query.run()
     table = result.collect()
     seconds = perf_counter() - start
-    if endpoint:
+    if session.endpoint:
         (report,) = submitted.report()
     else:
         report = result.report
     metrics = report.get("backend_metrics", {})
+    if session.endpoint and "input_ready_s" not in report:
+        query_s = max(seconds - report.get("boot_s", 0.0), 1e-9)
+    else:
+        query_s = (
+            report["wall_s"]
+            + report.get("datafusion_s", 0.0)
+            + report.get("input_ready_s", 0.0)
+            + report.get("physical_prepare_s", 0.0)
+            + report.get("finish_s", 0.0)
+        )
+    prompt_tokens = metrics.get(
+        "prompt_tokens", report.get("fresh_tokens", 0) + report.get("cached_tokens", 0)
+    )
+    input_tokens_per_second = prompt_tokens / max(query_s, 1e-9)
+    usd_per_query = query_s / 3600.0 * session.config.gpus * session.device.usd_per_hour
     print(
         run,
         task,
-        f"{seconds:.3f}s",
-        f"{len(ids) / seconds:.2f} rows/s",
+        f"{query_s:.3f}s",
+        f"{input_tokens_per_second:.1f} input_tok/s",
+        f"${usd_per_query:.6f}/query",
         report.get("boot_kind", ""),
         metrics.get("capacity", report.get("boot", {})),
         "cached tokens",

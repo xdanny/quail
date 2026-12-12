@@ -8,7 +8,7 @@ from collections import Counter
 import numpy as np
 import pyarrow as pa
 
-from quail.baselines.request_scheduling import (
+from quail.backends.request.scheduling import (
     NATIVE_COUNTERS,
     native_counts,
     num_prompt_tokens,
@@ -42,7 +42,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
                                read_answer, *, body_texts=None,
                                question_texts=None):
     active = list(range(len(bodies)))
-    answers = {}
+    bits = {}
     requests = prompt_tokens = cached_tokens = 0
     started = time.perf_counter()
     stages = []
@@ -70,8 +70,8 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
         next_active = []
         for document, output in zip(evaluated, outputs):
             answer = bool(read_answer(output))
-            answers[(document, stage_index)] = answer
-            requests += int(getattr(output, "num_requests", 1) or 1)
+            bits[(document, stage_index)] = answer
+            requests += 1
             prompt_tokens += num_prompt_tokens(output)
             cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
             if answer:
@@ -85,7 +85,7 @@ def operator_at_a_time_filter(client, sampling_params, bodies, questions,
     return {
         "wall_s": time.perf_counter() - started,
         "survivors": active,
-        "answers": answers,
+        "answers": bits,
         "requests": requests,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
@@ -148,11 +148,11 @@ def pipelined_filter(client, sampling_params, bodies, questions, read_answer,
         "doc_cap": result["doc_cap"],
     }
 
-def filter_answers(alias, written_positions, answers) -> pa.Table:
+def filter_answers(alias, written_positions, bits) -> pa.Table:
     documents = []
     predicates = []
     values = []
-    for (document, stage_index), answer in sorted(answers.items()):
+    for (document, stage_index), answer in sorted(bits.items()):
         documents.append(int(document))
         predicates.append(int(written_positions[stage_index]))
         values.append(bool(answer))
@@ -201,15 +201,15 @@ def classify_documents(client, spec, bodies) -> dict:
     started = time.perf_counter()
     outputs = client.generate(prompts, params, use_tqdm=False) if prompts else []
     wall_s = time.perf_counter() - started
-    labels = []
+    predictions = []
     unmatched = 0
     for output in outputs:
         text = output.outputs[0].text or ""
         label = match_label(text, spec.labels)
         unmatched += label is None
-        labels.append(label)
+        predictions.append(label)
     return {
-        "labels": labels,
+        "labels": predictions,
         "wall_s": wall_s,
         "requests": len(prompts),
         **_generation_counts(outputs),
@@ -217,44 +217,9 @@ def classify_documents(client, spec, bodies) -> dict:
     }
 
 
-def choose_documents(client, spec, bodies) -> dict:
-    """Score one option block per label per prompt body; take the best label.
-
-    Args:
-        client: The decision engine client.
-        spec: The RequestClassifySpec with the labels, the prompt tail,
-            and the option offsets.
-        bodies: Token ids for each prompt before the tail, preamble included.
-
-    Returns:
-        The same fields as classify_documents; no answer is unmatched
-        and none generates tokens.
-    """
-    from quail.baselines.vllm_decision import choice_index, pooling_params
-
-    tail = token_list(spec.tail_token_ids)
-    prompts = [{"prompt_token_ids": body + tail} for body in bodies]
-    started = time.perf_counter()
-    outputs = (client.generate(prompts, pooling_params(spec.option_offsets))
-               if prompts else [])
-    wall_s = time.perf_counter() - started
-    prompt_tokens = sum(len(output.prompt_token_ids) for output in outputs)
-    cached_tokens = sum(int(output.num_cached_tokens or 0) for output in outputs)
-    return {
-        "labels": [spec.labels[choice_index(output)] for output in outputs],
-        "wall_s": wall_s,
-        "requests": len(prompts),
-        "prompt_tokens": prompt_tokens,
-        "cached_tokens": cached_tokens,
-        "fresh_tokens": prompt_tokens - cached_tokens,
-        "generated_tokens": 0,
-        "unmatched": 0,
-    }
-
-
-def classification_rows(spec, columns, labels) -> Rows:
+def classification_rows(spec, columns, predictions) -> Rows:
     """Build classified rows and remove rows without a matching label."""
-    rows = Rows(columns, pa.table({spec.output: pa.array(labels, pa.string())}))
+    rows = Rows(columns, pa.table({spec.output: pa.array(predictions, pa.string())}))
     return rows.filter(rows.column(spec.output).is_valid())
 
 
@@ -422,7 +387,7 @@ def read_extractions(outputs, texts, wall_s: float) -> dict:
     where the next token would leave the document. A phrase the
     document holds none of gives nulls.
     """
-    answers, spans = [], []
+    values, spans = [], []
     unanswered = unaligned = cut = 0
     for output, document in zip(outputs, texts):
         phrase = read_phrase(output.outputs[0].text or "")
@@ -434,10 +399,10 @@ def read_extractions(outputs, texts, wall_s: float) -> dict:
         elif held[0] != phrase:
             cut += 1
         span = None if held is None else held[1]
-        answers.append(None if span is None else document[span[0]:span[1]])
+        values.append(None if span is None else document[span[0]:span[1]])
         spans.append(span)
     return {
-        "answers": answers,
+        "answers": values,
         "spans": spans,
         "wall_s": wall_s,
         "requests": len(outputs),
@@ -452,19 +417,19 @@ def allowed_members_by_anchor(anchor, partners, anchor_ids, members, pairs) -> l
     """Per anchor, the member indices its equality conditions allow."""
     position = partners.index(pair_partner(anchor, partners))
     by_partner = members_by_partner(members, position)
-    rows = partner_map(pairs, anchor, partners[position])
-    return [allowed_members(rows, by_partner, anchor_id)
+    by_anchor = partner_map(pairs, anchor, partners[position])
+    return [allowed_members(by_anchor, by_partner, anchor_id)
             for anchor_id in anchor_ids]
 
 
-def join_answers(spec, rows, answers, anchor, partners) -> pa.Table:
+def join_answers(spec, pairs, bits, anchor, partners) -> pa.Table:
     columns = {
-        alias: [int(row[index]) for row in rows]
+        alias: [int(row[index]) for row in pairs]
         for index, alias in enumerate(spec.aliases)
     }
     return answer_table(
         columns,
-        answers,
+        bits,
         "join_answers",
         metadata={
             "anchor": anchor,

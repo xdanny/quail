@@ -2716,7 +2716,6 @@ source = { editable = "." }
 dependencies = [
     { name = "datasets" },
     { name = "gigatoken" },
-    { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'emscripten' or sys_platform == 'win32'" },
@@ -2760,7 +2759,6 @@ modal = [
 requires-dist = [
     { name = "datasets", specifier = "==5.0.1" },
     { name = "gigatoken", specifier = "==0.10.0" },
-    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "huggingface-hub", specifier = "==1.28.0" },
     { name = "numpy", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'", specifier = "==2.3.5" },
     { name = "numpy", marker = "sys_platform == 'emscripten' or sys_platform == 'win32'", specifier = "==2.5.2" },

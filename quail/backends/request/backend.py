@@ -5,14 +5,13 @@ from __future__ import annotations
 import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any
 
 from quail.backends.base import GpuContext
-from quail.backends.hardware import cuda_support
 from quail.backends.quail.executor.images import RegionImages
+from quail.backends.request.execution import RequestModelExecution
 from quail.backends.resources import release_models
-from quail.baselines.execution import RequestModelExecution
-from quail.baselines.images import ImagePrompts
 from quail.common.pairs import columns_key
 from quail.execution.metrics import scalar_node_metrics
 from quail.execution.runner import ExecutionContext, GenericRunner, compute_subgraph
@@ -46,35 +45,48 @@ def execute_request_graph(context, backend, engine_state, boot):
 
 @contextmanager
 def request_context(backend, registry, envelope, settings, documents, texts, columns):
-    """Bind the same request engine and scan inputs for local and server SQL."""
-    model = registry.model(envelope["model"])
-    execution = backend.start(GpuContext(
-        gpu_index=0, gpus=1, model=model, device=registry.device(envelope["device"]),
-        query_settings={**envelope["settings"], **settings,
-                        "documents": documents, "document_texts": texts},
-    ))
-    client = settings["client"]
-    if (getattr(backend.engine, "reset_cache_per_region", True)
-            and client.reset_prefix_cache() is False):
-        raise RuntimeError("request engine did not reset its prefix cache")
-    with closing(RegionImages(documents, columns, model)) as images:
-        if images:
-            if not hasattr(client, "image_pad_id"):
-                raise ValueError(f"{backend.name} reads no image documents")
-            client.images = ImagePrompts(images, client.image_pad_id())
-            execution.submit_text = False
-        try:
-            yield ExecutionContext(
-                runtimes=registry.runtimes,
-                model_execution=execution,
-                sources={
-                    **{alias: range(len(value)) for alias, value in documents.items()},
-                    **{columns_key(alias): table for alias, table in columns.items()},
-                },
-            )
-        finally:
+    """Bind the request engine and scan inputs for local and server SQL."""
+    lock = settings.setdefault("region_lock", Lock())
+    with lock:
+        model = registry.model(envelope["model"])
+        client = settings["client"]
+        if getattr(backend.engine, "reset_cache_per_region", True):
+            if hasattr(client, "for_region"):
+                client = client.for_region()
+            elif client.reset_prefix_cache() is False:
+                raise RuntimeError("request engine did not reset its prefix cache")
+        execution = backend.start(GpuContext(
+            gpu_index=0,
+            gpus=1,
+            model=model,
+            device=registry.device(envelope["device"]),
+            query_settings={**envelope["settings"], **settings, "client": client,
+                            "documents": documents, "document_texts": texts},
+        ))
+        with closing(RegionImages(documents, columns, model)) as images:
             if images:
-                client.images = None
+                if not hasattr(client, "bind_images"):
+                    raise ValueError(f"{backend.name} reads no image documents")
+                client.bind_images(images)
+                execution.submit_text = False
+            try:
+                yield ExecutionContext(
+                    runtimes=registry.runtimes,
+                    model_execution=execution,
+                    sources={
+                        **{
+                            alias: range(len(value))
+                            for alias, value in documents.items()
+                        },
+                        **{
+                            columns_key(alias): table
+                            for alias, table in columns.items()
+                        },
+                    },
+                )
+            finally:
+                if images:
+                    client.bind_images(None)
 
 
 def _run_request_graph(context, backend, execution, boot):
@@ -127,20 +139,9 @@ def _warm_boot() -> dict:
     }
 
 
-UNSERVED_ARCHS = frozenset({"lfm3", "qwen4"})
-
-
 @dataclass
 class LoadedRequestEngine:
-    """One request engine loaded for a backend configuration.
-
-    Attributes:
-        settings: The client, sampling parameters, and capacity the
-            engine adapter's boot returned.
-        resources: Owns the engine; closing it stops the engine.
-        prepared_boot: The boot record of a prepare_request not yet
-            consumed by an execute_request.
-    """
+    """One request engine loaded for a backend configuration."""
 
     settings: dict = field(default_factory=dict)
     resources: ExitStack = field(default_factory=ExitStack)
@@ -152,11 +153,7 @@ class LoadedRequestEngine:
 
 @dataclass(frozen=True)
 class RequestBackend:
-    """A model backend that submits one request per prompt to an engine.
-
-    The adapter starts a native engine or connects to an HTTP endpoint.
-    Submission strategies turn filters, joins and maps into requests.
-    """
+    """Submit filters, joins and maps to an engine as individual requests."""
 
     name: str
     engine: Any
@@ -182,41 +179,18 @@ class RequestBackend:
         return getattr(self.engine, "requires_cuda", True)
 
     def supports(self, model, device, gpus: int) -> SupportResult:
-        if hasattr(self.engine, "supports"):
-            return self.engine.supports(model, device, gpus)
-        label = self.engine.label
-        roles = getattr(self.engine, "roles", frozenset({"generative"}))
-        if model.role not in roles:
-            return SupportResult.reject(
-                f"{label} does not support model {model.name!r}: "
-                f"it serves {', '.join(sorted(roles))} models"
+        return self.engine.supports(model, device, gpus)
+
+    def runtime_key(self, envelope, registry) -> tuple:
+        if hasattr(self.engine, "runtime_key"):
+            return self.engine.runtime_key(
+                registry.model(envelope["model"]), registry.device(envelope["device"])
             )
-        support = cuda_support(model, device, label)
-        if not support.supported:
-            return support
-        if gpus != 1:
-            return SupportResult.reject(
-                f"the {label} request backends use one model copy on one GPU"
-            )
-        if model.bidirectional:
-            return SupportResult.reject(
-                f"{label} does not support model {model.name!r}: it runs "
-                f"causal attention, not the {model.attention_mask} mask")
-        if model.arch in UNSERVED_ARCHS:
-            return SupportResult.reject(
-                f"{label} does not support model {model.name!r}: it has no "
-                f"model for architecture {model.arch!r}")
-        if model.canvas_tokens == 1 and not getattr(self.engine, "reads_logprobs",
-                                                     False):
-            return SupportResult.reject(
-                f"{label} does not support model {model.name!r}: its answer is "
-                f"read from the first canvas row's logprobs, which {label} "
-                f"does not return")
-        return SupportResult.accept()
+        return self.engine_name, envelope["model"], envelope["device"], envelope["gpus"]
 
     @property
     def request_settings(self) -> dict:
-        """How Rust's planner submits this backend's operators."""
+        """Return submission settings for the Rust planner."""
         return {
             "backend_name": self.name,
             "filter_submission": self.filter_submission,
@@ -276,7 +250,7 @@ class RequestBackend:
         return execute_request_graph(context, self, engine.settings, boot)
 
     def release_request(self, state) -> None:
-        """Stop the engine loaded for this configuration."""
+        """Stop the loaded engine."""
         if self.requires_cuda:
             release_models(state)
         elif engine := state.pop("engine", None):

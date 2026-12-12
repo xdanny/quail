@@ -6,8 +6,6 @@ import re
 from collections import defaultdict
 from queue import Empty, SimpleQueue
 
-from quail.execution.labels import match_label
-
 
 class TokenMaskProvider:
     """Track committed tokens and count forced tokens offered across all mask rows."""
@@ -39,9 +37,12 @@ class TokenMaskProvider:
                 if token in self.stops and terminal:
                     self.stopped = True
                 elif token in choices:
-                    self.state = choices[token]
+                    self._advance(choices[token])
                 else:
                     raise ValueError(f"Splash committed an inadmissible token {token}")
+
+    def _advance(self, state):
+        self.state = state
 
     def __call__(self, event):
         self.finish()
@@ -116,7 +117,6 @@ class LabelTrieMaskProvider(TokenMaskProvider):
                 text = tokenizer.decode(path).decode()
                 if (
                     text not in (label, " " + label)
-                    or match_label(text, spec.labels) != label
                     or self.labels.setdefault(path, label) != label
                 ):
                     raise ValueError(
@@ -183,6 +183,19 @@ class DocumentCopyMaskProvider(TokenMaskProvider):
         self.index = DocumentIndex(document)
         self.vocab = vocab
         self.transitions = {}
+        self.last_span = None
+
+    def _advance(self, state):
+        previous_depth, _ = self.state
+        self.state = state
+        depth, positions = state
+        for size in range(depth, previous_depth, -1):
+            for end in positions:
+                position = end - (depth - size)
+                start = position - size
+                if position in self.index.ends and start in self.index.starts:
+                    self.last_span = self.index.starts[start], self.index.ends[position]
+                    return
 
     def choices(self, state):
         if state in self.transitions:
@@ -211,7 +224,10 @@ class DocumentCopyMaskProvider(TokenMaskProvider):
     def source_text(self, decoded):
         depth, positions = self.state
         for end in positions:
-            if depth and end in self.index.ends:
+            if depth and end in self.index.ends and end - depth in self.index.starts:
                 start = self.index.starts[end - depth]
                 return self.index.document[start : self.index.ends[end]]
+        if self.last_span is not None:
+            start, end = self.last_span
+            return self.index.document[start:end]
         return ""

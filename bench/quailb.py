@@ -61,9 +61,8 @@ from quail_b.substrait import Filter, InList, PlanInfo, StartsWith
 # the planner's default selectivity
 SELECTIVITY = {**FILTER_SELECTIVITY_ESTIMATES, **JOIN_SELECTIVITY_ESTIMATES,
                **IN_LIST_SELECTIVITY_ESTIMATES}
-TEXT_REQUEST_BACKENDS = frozenset({
-    "omlx",
-    "splash",
+TOKEN_BACKENDS = frozenset({"quail", "splash"})
+TEXT_VLLM_BACKENDS = frozenset({
     "dumb_vllm",
     "ngram_vllm",
     "pipelined_vllm",
@@ -83,6 +82,37 @@ def labeled(query_ids) -> bool:
 def data_directory(root, scale_factor: float, query_ids) -> Path:
     """Return the directory of the queries' input tables under root."""
     return Path(root) / (f"sf{scale_factor}" if labeled(query_ids) else "sec")
+
+
+def prepare_data(directory, scale_factor, query_ids, collection_id, label_root=None):
+    """Prepare missing tables and resolve one label collection for every family."""
+    import pyarrow.parquet as pq
+
+    from quail_b.data import CORPUS_COLUMNS
+    from quail_b.sec import build_sec_corpus
+
+    directory.mkdir(parents=True, exist_ok=True)
+    if not labeled(query_ids):
+        if not (directory / "manifest.json").exists():
+            build_sec_corpus(directory)
+    else:
+        names = {
+            source.table for query_id in query_ids
+            for source in benchmark.get_query(query_id).info.relations
+        }
+        for name in sorted(names):
+            path = directory / f"{name}.parquet"
+            # a table an earlier benchmark version wrote lacks its columns
+            if (path.exists() and set(CORPUS_COLUMNS[name])
+                    <= set(pq.read_schema(path).names)):
+                continue
+            pq.write_table(benchmark.load_table(name, scale_factor=scale_factor),
+                           path)
+    suite = benchmark.load_benchmark(
+        query_ids, scale_factor=scale_factor, data_dir=directory,
+        collection_id=collection_id or None, accuracy=labeled(query_ids),
+        root=label_root or None)
+    return None if suite.ground_truth is None else suite.ground_truth.collection_id
 
 
 def register_tables(session, data_dir):
@@ -195,15 +225,14 @@ def answer_oracle(ground_truth, tables):
 def answer_name(output: str, relations, outputs, aliases: dict) -> str:
     """Return the name Quail gave an operator's answer column.
 
-    An answer the query returns under its output name keeps that name.
-    One the query only tests, sorts by, or aggregates has no name in its
-    SQL, so Quail names its column itself, and it is the one unnamed
-    answer over the operator's relations.
+    Returned answers keep their output names. Quail names answers used only
+    for predicates, sorting or aggregation. Each operator must have one
+    unnamed answer over its relations.
 
     Args:
         output: The operator's output name in the benchmark's plan.
         relations: The aliases the operator reads.
-        outputs: The output names of the plan's operators of this kind.
+        outputs: Output names for the same operator kind.
         aliases: Each answer column Quail computed -> the aliases it reads.
 
     Raises:
@@ -323,9 +352,8 @@ def join_anchors(result) -> dict:
 def prompt_pieces(query, info: PlanInfo, anchors) -> dict | None:
     """Return the prompt token ids around each document, for QUAIL-B.
 
-    QUAIL-B sizes the prefix trie of the run's requests from these
-    pieces and the saved answer tables, after the run; nothing is
-    tracked while the query runs. A classification's pieces come from
+    quail-b sizes the prefix trie after the run using the prompt pieces
+    and saved answer tables. A classification's pieces come from
     its prompt, which names every label, whatever rule reads the label.
     A score laid out with its own head cannot be described with one
     preamble, so the query reports no pieces and no token minimum.
@@ -350,7 +378,10 @@ def prompt_pieces(query, info: PlanInfo, anchors) -> dict | None:
              *(prompt for prompt, _ in classifies.values()), *joins]
     preamble = next((list(lower(prompt).preamble_token_ids)
                      for prompt in every if lower(prompt).preamble_token_ids), [])
-    pieces = {"tokenizer": query.session.model.hf_name, "preamble": preamble,
+    model = query.session.model
+    local = not model.revision or model.hf_name.startswith(("~", "/", "."))
+    tokenizer = query.session.tokenizer_file if local else model.hf_name
+    pieces = {"tokenizer": tokenizer, "preamble": preamble,
               "filters": [], "joins": [], "classifies": [], "scores": [],
               "extracts": [], "features": [], "maps": []}
     for alias, written_prompts in filters.items():
@@ -462,7 +493,7 @@ def _submission_to_answer_s(
         # DataFusion's planning and operators around the model region
         + report.get("datafusion_s", 0.0)
     )
-    if backend == "quail":
+    if backend in TOKEN_BACKENDS:
         runtime_s += (
             frontend_s
             + report["input_ready_s"]
@@ -477,7 +508,7 @@ def kernel_cache_files() -> dict[str, int]:
     Returns:
         The entry count of each subdirectory of QUAIL_CACHE_DIR (default
         ``~/.cache/quail/kernels``), by name, or an empty dict when it is
-        missing. A count that grows across a query shows a compile inside it.
+        missing. A higher count after a query indicates a compile.
     """
     root = Path(os.path.expanduser(
         os.environ.get("QUAIL_CACHE_DIR", "~/.cache/quail/kernels")))
@@ -491,7 +522,8 @@ def kernel_cache_files() -> dict[str, int]:
 
 def run_query(session, spec: QuerySpec, tables) -> RunOutput:
     """Execute one query and return benchmark ids, answers, and measurements."""
-    cache_before = kernel_cache_files()     # before the timed window
+    backend = session.config.backend
+    cache_before = kernel_cache_files() if backend == "quail" else None
     submitted = time.perf_counter()
     for name, table in tables.items():
         if name not in session.catalog:
@@ -517,8 +549,10 @@ def run_query(session, spec: QuerySpec, tables) -> RunOutput:
         finish_s=result.report["finish_s"],
         answer_prepare_s=answer_prepare_s,
     )
-    if session.config.backend == "quail":
+    if backend in TOKEN_BACKENDS:
         output.measurements["frontend_s"] = frontend_s
+    output.prompt_pieces = prompt_pieces(query, info, join_anchors(result))
+    if backend == "quail":
         output.measurements["memory_trace"] = result.report.get(
             "memory_trace", [])
         output.measurements["memory_trace_started"] = result.report.get(
@@ -528,12 +562,14 @@ def run_query(session, spec: QuerySpec, tables) -> RunOutput:
             output.measurements[name] = result.report.get(name)
         output.measurements["kernel_cache_files"] = {
             "before": cache_before, "after": kernel_cache_files()}
-    if session.config.backend in TEXT_REQUEST_BACKENDS:
+    elif backend == "splash":
+        metrics = result.report["backend_metrics"]
+        output.measurements["capacity"] = metrics["capacity"]
+        if output.prompt_pieces is None:
+            output.measurements["input_tokens"] = metrics["prompt_tokens"]
+    elif backend in TEXT_VLLM_BACKENDS:
         metrics = result.report["backend_metrics"]
         output.measurements["input_tokens"] = metrics["prompt_tokens"]
-        if session.config.backend in ("omlx", "splash"):
-            output.measurements["capacity"] = metrics["capacity"]
-    output.prompt_pieces = prompt_pieces(query, info, join_anchors(result))
     return output
 
 
@@ -548,8 +584,11 @@ def refused_queries(session, query_ids, data_dir) -> dict[str, str]:
     for query_id in query_ids:
         spec = benchmark.get_query(query_id)
         plan = build_query(session, spec).plan()
-        if isinstance(plan, Refusal):
-            refused[query_id] = " ".join(plan.reasons)
+        plans = plan if isinstance(plan, tuple) else (plan,)
+        reasons = [reason for item in plans if isinstance(item, Refusal)
+                   for reason in item.reasons]
+        if reasons:
+            refused[query_id] = " ".join(dict.fromkeys(reasons))
             print(f"[quail-b] {query_id}: skipped on {session.config.backend}: "
                   f"{refused[query_id]}", flush=True)
     return refused
@@ -568,9 +607,8 @@ def run_suite(only=None, *, scale_factor=0.1, config, data_dir=None,
     if usd_per_hour is None:
         usd_per_hour = DEVICES[config.device].usd_per_hour
     skipped = {}
-    explicit = only is not None
     only = list(query_specs()) if only is None else list(only)
-    if explicit and only and data_dir is not None:
+    if only and data_dir is not None:
         with quail.Session(config) as preflight_session:
             skipped.update(refused_queries(preflight_session, only, data_dir))
         only = [query_id for query_id in only if query_id not in skipped]
@@ -581,7 +619,7 @@ def run_suite(only=None, *, scale_factor=0.1, config, data_dir=None,
         "warmup": "tokenizer, engine, and kernel startup excluded",
         "timing_boundary": (
             "raw document tables and query submission to answer"
-            if config.backend == "quail"
+            if config.backend in TOKEN_BACKENDS
             else "prompt text submission to answer"
         ),
         "cache_reuse": "one session per backend and query family",
@@ -623,11 +661,12 @@ def _empty_record(skipped, *, scale_factor, data_dir, ground_truth_collection, r
         collection_id=ground_truth_collection, accuracy=labeled(skipped),
         root=root)
     started = datetime.now(timezone.utc).isoformat()
+    truth = suite.ground_truth
     record = {
         "schema_version": RUN_SCHEMA_VERSION, "quail_b_version": __version__,
         "scale_factor": scale_factor, "corpus_id": suite.corpus_id,
-        "collection_id": suite.ground_truth.collection_id,
-        "reference_model": suite.ground_truth.reference_model,
+        "collection_id": None if truth is None else truth.collection_id,
+        "reference_model": None if truth is None else truth.reference_model,
         "metadata": metadata, "gpu_count": config.gpus,
         "gpu_hourly_rate_usd": usd_per_hour,
         "started_at": started, "finished_at": started, "status": "complete",
@@ -643,7 +682,7 @@ def main():
     parser.add_argument("--sf", type=float, choices=(0.1, 0.5, 1.0), default=0.1)
     parser.add_argument("--only", help="comma-separated query IDs")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--backend", default="quail")
+    parser.add_argument("--backend", default="")
     parser.add_argument("--device", required=True)
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--data-dir", help="directory containing input Parquet files")

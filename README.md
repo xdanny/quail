@@ -28,7 +28,7 @@ we use DataFusion to parse, plan, and run the rest of the SQL.
 
 ## Run Quail Server on Apple Silicon
 
-Start Quail Server once and submit SQL over Arrow Flight. Quail runs native Splash on the Mac. The server needs no oMLX, vLLM, Torch or Modal installation. The same client can connect to a Quail Server running CUDA.
+Quail selects native Splash on Apple Silicon and Quail on CUDA. The same Arrow Flight client submits SQL to either server. The Mac needs no vLLM, Torch or Modal installation.
 
 Install `uv`, Rust, Xcode Command Line Tools, [Splash 1.8.0 and the model files](docs/apple-silicon-mlx.md). The default profile uses Qwen4 oQ6e with a DFlash2 draft on a 64 GB M5 Pro.
 
@@ -41,7 +41,7 @@ tools/serve
 
 The check prepares the checkpoint and validates the tokenizer. The server listens on `127.0.0.1:50051`. It loads weights on the first AI query and keeps one engine warm across clients. Free memory before running inference. Qwen4 used about 40 GB on the benchmark Mac.
 
-In a second terminal, run the benchmark from the checkout. The first command only asks the server to explain the queries. The second runs inference.
+Run the benchmark from the checkout in a second terminal. The first command only asks the server to explain the queries. The second runs inference.
 
 ```bash
 tools/bench server --plan-only
@@ -67,6 +67,15 @@ with quail.Session.connect() as session:
     print(run.report())
 ```
 
+Quail Server selects Splash from the device when you run `quail-server --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb`. Python makes the same choice for local SQL.
+
+```python
+import quail
+
+config = quail.EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb")
+assert config.backend == "splash"
+```
+
 ## Choose a target
 
 | Task | Command |
@@ -75,12 +84,24 @@ with quail.Session.connect() as session:
 | Start Quail Server on an H100 | `tools/serve cuda --device h100-sxm` |
 | Benchmark either server | `tools/bench server --endpoint grpc://127.0.0.1:50051 --rows 24` |
 | Run a local benchmark in one process | `tools/bench splash --rows 24` |
-| Run a local quail-b query | `tools/bench splash --query IMDB-4 --sf 0.1` |
+| Run a local quail-b query | `tools/bench --query IMDB-4 --sf 0.1` |
 | Preview a cloud submission | `tools/bench modal --query IMDB-4 --dry-run` |
 
-The launchers select dependencies from `uv.lock`. The client uses `.venv-server`, Splash uses `.venv-mlx`, CUDA uses `.venv-cuda`, and Modal uses `.venv-modal`. Local quail-b runs and Modal submissions require access to the private quail-b repository. Modal runs benchmark jobs on cloud GPUs. The Flight client works with a running Quail Server.
+The launchers select dependencies from `uv.lock`. The client uses `.venv-server`, Splash uses `.venv-splash`, CUDA uses `.venv-cuda`, and Modal uses `.venv-modal`. Local quail-b runs and Modal submissions require access to the private quail-b repository. Modal runs benchmark jobs on cloud GPUs. The Flight client works with a running Quail Server.
 
-Run only one engine per checkpoint. Stop the native server before starting an in-process benchmark on the same weights. See the [Mac guide](docs/apple-silicon-mlx.md) for supported operations, memory limits and existing HTTP setups.
+Run only one engine per checkpoint. Stop the native server before starting an in-process benchmark on the same weights. Splash isolates KV per model region by default (`QUAIL_SPLASH_ISOLATE_QUERIES=1`) and disables persistent KV by default (`QUAIL_SPLASH_MAX_CACHE_DISK=0`).
+
+### Compare quail-b runs
+
+Run the same query IDs at the same scale factor with the same reference collection. The [Mac guide](docs/apple-silicon-mlx.md) covers checkpoint setup and comparison limits.
+
+```bash
+tools/bench --query IMDB-4 --sf 0.1 --output-dir results/mac
+tools/bench cuda --model qwen4-35b-a3b-fp8 --query IMDB-4 --sf 0.1
+tools/bench modal --model qwen4-35b-a3b-fp8 --query IMDB-4 --sf 0.1
+```
+
+Each run reports query time, `input_tokens_per_second` and `$/query` without model startup. The Mac command writes `manifest.json`, `splash/run.json`, `splash/measurements.parquet` and `measurements.parquet` under `results/mac/`. CUDA and Modal use `quail/` for the backend results.
 
 ## AI functions
 
@@ -94,8 +115,8 @@ Run only one engine per checkpoint. Stop the native server before starting an in
 | `AI.MAP` | Open-ended text: the model's answer to your instruction, up to a token limit |
 | `AI.SAE_FEATURES` | The model's strongest internal features for the prompt |
 
-The Mac backends support `AI.IF` (including joins), `AI.CLASSIFY`, `AI.EXTRACT`,
-`AI.EXTRACT_SPAN`, and `AI.MAP`.
+Splash supports `AI.IF` (including joins), `AI.CLASSIFY`, `AI.EXTRACT`,
+`AI.EXTRACT_SPAN`, and `AI.MAP`. Splash refuses `AI.SCORE` and `AI.SAE_FEATURES`.
 
 The [SQL reference](https://fsdatalab.github.io/quail/docs/user-guide/sql)
 describes each function. The model decides which functions you can use;

@@ -38,6 +38,7 @@ from typing import Callable, Mapping
 import _quail_native
 import numpy as np
 
+from quail.backends.hardware import effective_model
 from quail.common import budgets
 from quail.common.pairs import pair_table, partner_map
 from quail.common.tokens import prefix_tree
@@ -398,6 +399,7 @@ def speed_of_light_estimate(
     """
     model = model or query.session.model
     device = device or query.session.device
+    model = effective_model(model, device)
     if credit_shared_prefixes is None:
         credit_shared_prefixes = not model.bidirectional
     elif credit_shared_prefixes and model.bidirectional:

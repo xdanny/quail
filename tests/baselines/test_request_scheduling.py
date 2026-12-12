@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quail.baselines.request_scheduling import (
+from quail.backends.request.scheduling import (
     run_filter_sequence,
     run_filter_sequence_async,
     true_bit,

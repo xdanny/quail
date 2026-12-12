@@ -68,7 +68,7 @@ class Engine:
 
     @classmethod
     def open(cls, model: str, device: str, gpus: int = 1,
-             backend: str = "quail") -> Engine:
+             backend: str = "") -> Engine:
         """Open an engine on a new session of ``model`` on ``device``."""
         from quail.api.config import EngineConfig
         from quail.api.session import Session

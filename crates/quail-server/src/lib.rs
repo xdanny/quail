@@ -440,9 +440,7 @@ pub fn run(
     if let Some(gpus) = take("gpus") {
         config.gpus = gpus.parse()?;
     }
-    if let Some(backend) = take("backend") {
-        config.backend = backend;
-    }
+    config.backend = take("backend").unwrap_or_default();
     let listen = take("listen").unwrap_or_else(|| "127.0.0.1:50051".to_string());
     let data = take("data").unwrap_or_else(|| "quail-server-data".to_string());
     if !options.is_empty() {
@@ -453,6 +451,9 @@ pub fn run(
         .ok()
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
+    if config.backend.is_empty() {
+        config.backend = session.backend().unwrap_or("quail").to_string();
+    }
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     println!(
         "Quail Server: {} on {}, at {listen} (backend={})",
