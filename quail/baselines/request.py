@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from quail.backends.base import GpuContext
+from quail.backends.hardware import cuda_support
 from quail.backends.quail.executor.images import RegionImages
 from quail.backends.resources import release_models
 from quail.baselines.execution import RequestModelExecution
@@ -17,7 +18,7 @@ from quail.execution.runner import ExecutionContext, GenericRunner, compute_subg
 from quail.execution.runtimes import ModelNodeRuntime
 from quail.execution.types import PhysicalResponse, export_physical_outputs
 from quail.physical import RequestExecution, Scan
-from quail.specs import DEVICES, SupportResult
+from quail.specs import SupportResult
 
 
 def execute_request_graph(context, backend, engine_state, boot):
@@ -118,9 +119,6 @@ def request_runtimes() -> dict:
     return {RequestExecution.runtime_key: ModelNodeRuntime()}
 
 
-SUPPORTED_DEVICES = frozenset(name for name, spec in DEVICES.items() if spec.cuda_name)
-
-
 def _warm_boot() -> dict:
     return {
         "kind": "warm",
@@ -197,10 +195,9 @@ class RequestBackend:
                 f"{label} does not support model {model.name!r}: "
                 f"it serves {', '.join(sorted(roles))} models"
             )
-        if device.name not in SUPPORTED_DEVICES:
-            return SupportResult.reject(
-                f"{label} does not support device {device.name!r}"
-            )
+        support = cuda_support(model, device, label)
+        if not support.supported:
+            return support
         if gpus != 1:
             return SupportResult.reject(
                 f"the {label} request backends use one model copy on one GPU"
@@ -246,7 +243,7 @@ class RequestBackend:
                 or client.is_healthy()
             ):
                 return engine, _warm_boot()
-            release_models(context.runtime_state)
+            self.release_request(context.runtime_state)
         envelope = context.request.plan
         model = context.registry.model(envelope["model"])
         allowed_ids = sorted(set(
@@ -254,7 +251,7 @@ class RequestBackend:
         ) | set(envelope["settings"]["false_ids"]))
         started = time.perf_counter()
         with ExitStack() as rollback:
-            rollback.callback(release_models, context.runtime_state)
+            rollback.callback(self.release_request, context.runtime_state)
             engine = LoadedRequestEngine()
             context.runtime_state["engine"] = engine
             engine.settings, boot = self.engine.boot(
@@ -277,4 +274,7 @@ class RequestBackend:
 
     def release_request(self, state) -> None:
         """Stop the engine loaded for this configuration."""
-        release_models(state)
+        if self.requires_cuda:
+            release_models(state)
+        elif engine := state.pop("engine", None):
+            engine.close()

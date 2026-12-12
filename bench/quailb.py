@@ -61,7 +61,9 @@ from quail_b.substrait import Filter, InList, PlanInfo, StartsWith
 # the planner's default selectivity
 SELECTIVITY = {**FILTER_SELECTIVITY_ESTIMATES, **JOIN_SELECTIVITY_ESTIMATES,
                **IN_LIST_SELECTIVITY_ESTIMATES}
-TEXT_VLLM_BACKENDS = frozenset({
+TEXT_REQUEST_BACKENDS = frozenset({
+    "omlx",
+    "splash",
     "dumb_vllm",
     "ngram_vllm",
     "pipelined_vllm",
@@ -526,10 +528,11 @@ def run_query(session, spec: QuerySpec, tables) -> RunOutput:
             output.measurements[name] = result.report.get(name)
         output.measurements["kernel_cache_files"] = {
             "before": cache_before, "after": kernel_cache_files()}
-    if session.config.backend in TEXT_VLLM_BACKENDS:
-        output.measurements["input_tokens"] = (
-            result.report["backend_metrics"]["prompt_tokens"]
-        )
+    if session.config.backend in TEXT_REQUEST_BACKENDS:
+        metrics = result.report["backend_metrics"]
+        output.measurements["input_tokens"] = metrics["prompt_tokens"]
+        if session.config.backend in ("omlx", "splash"):
+            output.measurements["capacity"] = metrics["capacity"]
     output.prompt_pieces = prompt_pieces(query, info, join_anchors(result))
     return output
 

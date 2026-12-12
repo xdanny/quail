@@ -22,5 +22,9 @@ fn start_python() {
         }
         pyo3::append_to_inittab!(_quail_native);
         quail_python::start_python().expect("Python starts");
+        pyo3::Python::attach(|py| {
+            py.import("quail")
+                .expect("Quail imports before parallel queries");
+        });
     });
 }

@@ -99,6 +99,8 @@ pub struct ModelSpec {
     #[serde(default = "two")]
     pub kv_bytes: f64,
     #[serde(default)]
+    pub mlx_kv_formats: Vec<String>,
+    #[serde(default)]
     pub w_mem_bytes: f64,
     #[serde(default)]
     pub vocab: i64,
@@ -443,6 +445,12 @@ pub struct DeviceSpec {
     pub price_source: String,
     #[serde(default)]
     pub cuda_name: String,
+    #[serde(default)]
+    pub mlx_kv_formats: Vec<String>,
+    #[serde(default)]
+    pub mlx_max_concurrent: usize,
+    #[serde(default)]
+    pub mlx_memory_bytes: u64,
     #[serde(default)]
     pub modal_gpu: String,
     #[serde(default = "sixteen")]

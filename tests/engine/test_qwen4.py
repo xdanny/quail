@@ -17,10 +17,6 @@ from quail.backends.quail.executor.gdn import GdnPhase
 from quail.backends.quail.executor.model_loading import engine_args, is_qwen4
 from quail.backends.quail.executor.models import qwen4
 from quail.backends.quail.executor.models.qwen4 import Qwen4Pipeline
-from quail.backends.quail.executor.models.vendor_qwen4.config import (
-    Qwen4MoeConfig,
-    Qwen4MoeTextConfig,
-)
 from quail.baselines.vllm import stock_vllm_backend
 from quail.common import budgets
 from quail.specs import B200, H100_SXM, MODELS, QWEN4_35B_A3B_FP8, ModelSpec
@@ -57,6 +53,12 @@ def test_qwen4_spec_is_registered_and_accepted_by_quail_on_h100_and_b200():
 
 
 def test_vendored_qwen4_config_parses_checkpoint_fields_and_validates():
+    pytest.importorskip("vllm")
+    from quail.backends.quail.executor.models.vendor_qwen4.config import (
+        Qwen4MoeConfig,
+        Qwen4MoeTextConfig,
+    )
+
     config = Qwen4MoeConfig(
         text_config={
             "model_type": "qwen4_moe_text",

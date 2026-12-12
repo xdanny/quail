@@ -66,13 +66,13 @@ engine = Engine()
 ";
 
 fn engine() -> Py<PyAny> {
-    load(ENGINE)
+    load(ENGINE, c"caller_engine")
 }
 
-fn load(code: &std::ffi::CStr) -> Py<PyAny> {
+fn load(code: &std::ffi::CStr, name: &std::ffi::CStr) -> Py<PyAny> {
     crate::start_python();
     Python::attach(|py| {
-        PyModule::from_code(py, code, c"caller_engine.py", c"caller_engine")
+        PyModule::from_code(py, code, c"caller_engine.py", name)
             .unwrap()
             .getattr("engine")
             .unwrap()
@@ -188,7 +188,7 @@ fn queries_own_their_caller_route_until_success_or_failure() -> Result<()> {
 
 #[test]
 fn a_failed_region_fails_the_query_without_running_the_regions_queued_behind_it() -> Result<()> {
-    let engine = load(FAILING);
+    let engine = load(FAILING, c"failing_engine");
     let executor = Arc::new(quail_python::executor_with_engine(Python::attach(|py| {
         engine.clone_ref(py)
     }))?);

@@ -304,3 +304,19 @@ def test_local_settings_and_environment_select_the_server(tmp_path, monkeypatch)
     with omlx._connection() as http:
         assert http.base_url.host == "test" and http.base_url.path == "/"
         assert http.headers["Authorization"] == "Bearer override"
+
+
+def test_local_benchmark_reuses_http_without_modal(server, monkeypatch, capsys):
+    from bench import __main__ as benchmark
+
+    _, requests = server
+    monkeypatch.setattr(
+        "quail.api.session.resolve_model_path", lambda *a, **kw: TOKENIZER
+    )
+    monkeypatch.setitem(sys.modules, "modal", None)
+    monkeypatch.setitem(sys.modules, "vllm", None)
+    monkeypatch.setattr(sys, "argv", ["bench", "omlx", "--rows", "2"])
+    benchmark.main()
+    output = capsys.readouterr().out
+    assert "measure filter" in output and "measure map" in output
+    assert len(requests) == 8

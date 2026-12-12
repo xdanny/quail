@@ -25,6 +25,7 @@ from quail.baselines.splash_constraints import (
     DocumentCopyMaskProvider,
     LabelTrieMaskProvider,
 )
+from quail.specs import DEVICES, MODELS
 
 MODEL = "qwen4-35b-oq6e-mtp"
 DEVICE = "apple-m5-pro-64gb"
@@ -385,6 +386,41 @@ def test_concurrent_window_warms_each_group_and_refills_on_each_completion(backe
     assert [r.logits[2] for r in outputs] == list(range(5))
 
 
+@pytest.mark.parametrize("heads", [True, False])
+def test_sibling_generation_can_overlap_before_the_leader_finishes(backend, heads):
+    client, runtime = backend
+    client.head_enabled = heads
+    client.limit = 2
+    outputs = []
+    items = [splash.Submission((1, i), 1, 0, budget=4) for i in (2, 3)]
+    submit = runtime.submit
+    held = Queue()
+
+    def hold_first(request, on_event, on_complete):
+        if request.frame.prompt_tokens == (1, 2):
+            def delay(call):
+                held.put(lambda: on_complete(call))
+
+            return submit(request, on_event, delay)
+        return submit(request, on_event, on_complete)
+
+    runtime.submit = hold_first
+    thread = Thread(target=lambda: outputs.extend(client.run(items)), daemon=True)
+    thread.start()
+    _, first, _ = runtime.pending.get(timeout=3)
+    if heads:
+        assert runtime.pending.empty()
+        first("a")
+    frame, second, _ = runtime.pending.get(timeout=3)
+    assert frame.prompt_tokens == (1, 3)
+    second("b")
+    if not heads:
+        first("a")
+    held.get(timeout=3)()
+    thread.join(timeout=3)
+    assert [out.outputs[0].text for out in outputs] == ["a", "b"]
+
+
 def test_failed_request_cancels_pending_siblings_without_retry(backend):
     client, runtime = backend
     errors = []
@@ -431,6 +467,47 @@ def test_score_validation_cache_clamp_and_head_ablation(backend, monkeypatch):
         off.score_options(prompts, (11, 10), [1], [0])
 
 
+def launch_options():
+    return splash.launch_options(MODELS[MODEL], DEVICES[DEVICE])
+
+
+def test_splash_chooses_the_first_common_device_format(monkeypatch):
+    from quail.backends import QuailBackend
+
+    apple = DEVICES[DEVICE]
+    inkling = MODELS["inkling-2-mini-native"]
+    qwen = MODELS[MODEL]
+    engine = splash.SplashEngine()
+    monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "auto")
+    monkeypatch.delenv("QUAIL_SPLASH_MAX_CONCURRENT", raising=False)
+    assert launch_options()["kv_format"] == "nvfp4"
+    assert launch_options()["limit"] == 8
+    assert splash.launch_options(inkling, apple)["kv_format"] == "int8"
+    other = replace(
+        apple,
+        name="other",
+        mlx_kv_formats=("bf16", "int8"),
+        mlx_max_concurrent=2,
+        mlx_memory_bytes=0,
+    )
+    assert engine.supports(qwen, other, 1).supported
+    opts = splash.launch_options(qwen, other)
+    assert (opts["kv_format"], opts["limit"], opts["max_memory"]) == ("bf16", 2, "auto")
+    assert not engine.supports(
+        inkling, replace(other, mlx_kv_formats=("nvfp4",)), 1
+    ).supported
+    assert not engine.supports(qwen, DEVICES["b200"], 1).supported
+    assert not QuailBackend().supports(qwen, DEVICES["b200"], 1).supported
+    monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "nvfp4")
+    with ExitStack() as stack, pytest.raises(ValueError, match="KV_FORMAT"):
+        engine.boot(inkling, [], device=apple, resources=stack)
+    assert (
+        QuailBackend()
+        .supports(MODELS["qwen3-4b-fp8"], DEVICES["h100-sxm"], 1)
+        .supported
+    )
+
+
 def test_model_resolution_and_launch_flags(monkeypatch, tmp_path):
     root, target = tmp_path / "splash", tmp_path / "models" / MODEL
     prepared = tmp_path / "models/.resolved/test"
@@ -469,7 +546,7 @@ def test_model_resolution_and_launch_flags(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("QUAIL_SPLASH_CACHE_HISTORY_SPACING", "23")
     monkeypatch.setenv("QUAIL_SPLASH_CACHE_DIR", str(tmp_path / "private"))
-    command = splash._command(root, prepared, MODEL, 4)
+    command = splash._command(root, prepared, MODEL, launch_options())
     assert command[:6] == [
         str(root / "engine/splash"),
         "serve-native",
@@ -484,7 +561,7 @@ def test_model_resolution_and_launch_flags(monkeypatch, tmp_path):
         "--idle-release": "off",
         "--persistent-cache": "on",
         "--cache-dir": str(tmp_path / "private"),
-        "--max-concurrent-requests": "4",
+        "--max-concurrent-requests": "8",
         "--cache-history-spacing": "4096",
     }
     assert (tmp_path / "private").stat().st_mode & 0o777 == 0o700
@@ -515,8 +592,6 @@ def test_native_process_exits_before_assembly_unlock_on_failure_and_close(
 ):
     import fcntl
 
-    from quail.specs import DEVICES, MODELS
-
     wire, native = modules
     monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "22")
     model = tmp_path / "models/.resolved/model"
@@ -533,8 +608,8 @@ def test_native_process_exits_before_assembly_unlock_on_failure_and_close(
         children.append(process)
         return process
 
-    def cpu_command(root, assembly, model, limit):
-        assert limit == 8
+    def cpu_command(root, assembly, model, opts):
+        assert opts["limit"] == 8
         ready = struct.pack(
             "<IIBIII2I",
             2,
@@ -585,13 +660,13 @@ def test_command_defaults_and_cached_states(tmp_path, monkeypatch):
     monkeypatch.delenv("QUAIL_SPLASH_KV_FORMAT", raising=False)
     monkeypatch.delenv("QUAIL_SPLASH_MAX_CONTEXT", raising=False)
     monkeypatch.delenv("QUAIL_SPLASH_CACHED_STATES", raising=False)
-    cmd = splash._command(tmp_path, tmp_path / "asm", MODEL, 4)
+    cmd = splash._command(tmp_path, tmp_path / "asm", MODEL, launch_options())
     assert cmd[3] == "1048576"
     assert "--cached-states" not in cmd
 
     monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "bf16")
     monkeypatch.setenv("QUAIL_SPLASH_CACHED_STATES", "exact")
-    cmd_bf16 = splash._command(tmp_path, tmp_path / "asm", MODEL, 8)
+    cmd_bf16 = splash._command(tmp_path, tmp_path / "asm", MODEL, launch_options())
     assert cmd_bf16[3] == "auto"
     assert cmd_bf16[cmd_bf16.index("--kv-format") + 1] == "bf16"
     assert cmd_bf16[cmd_bf16.index("--cached-states") + 1] == "exact"
@@ -709,8 +784,6 @@ def test_unhealthy_cached_client_triggers_reboot(monkeypatch):
 
 
 def test_invalid_splash_options_fail_before_model_prep(monkeypatch):
-    from quail.specs import DEVICES, MODELS
-
     called = False
 
     def fail_prep(*args):
@@ -722,21 +795,15 @@ def test_invalid_splash_options_fail_before_model_prep(monkeypatch):
     engine = splash.SplashEngine()
     monkeypatch.setenv("QUAIL_SPLASH_MAX_CONTEXT", "0")
     with pytest.raises(ValueError, match="MAX_CONTEXT"):
-        engine.boot(
-            MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
-        )
+        engine.boot(MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack())
     monkeypatch.delenv("QUAIL_SPLASH_MAX_CONTEXT")
     monkeypatch.setenv("QUAIL_SPLASH_CACHED_STATES", "typo")
     with pytest.raises(ValueError, match="CACHED_STATES"):
-        engine.boot(
-            MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
-        )
+        engine.boot(MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack())
     monkeypatch.delenv("QUAIL_SPLASH_CACHED_STATES")
     monkeypatch.setenv("QUAIL_SPLASH_HEAD_TOKENS", "typo")
     with pytest.raises(ValueError, match="HEAD_TOKENS"):
-        engine.boot(
-            MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack()
-        )
+        engine.boot(MODELS[MODEL], [], device=DEVICES[DEVICE], resources=ExitStack())
     assert not called
 
 
@@ -744,7 +811,7 @@ def test_zero_disk_cache_disables_persistent_cache_and_spawn_reaps_on_thread_err
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("QUAIL_SPLASH_MAX_CACHE_DISK", "0")
-    cmd = splash._command(tmp_path, tmp_path / "asm", MODEL, 4)
+    cmd = splash._command(tmp_path, tmp_path / "asm", MODEL, launch_options())
     assert cmd[cmd.index("--persistent-cache") + 1] == "off"
     assert "--cache-dir" not in cmd
     assert "--cache-history-spacing" not in cmd
@@ -777,3 +844,24 @@ def test_zero_disk_cache_disables_persistent_cache_and_spawn_reaps_on_thread_err
                 stack,
             )
     assert len(spawned) == 1 and spawned[0].poll() is not None
+
+
+def test_splash_benchmark_plans_without_cuda_or_modal(monkeypatch, capsys):
+    from bench import __main__ as benchmark
+
+    for package in ("vllm", "torch", "modal"):
+        monkeypatch.setitem(sys.modules, package, None)
+    monkeypatch.setattr(
+        "quail.api.session.resolve_model_path", lambda *a, **kw: TOKENIZER
+    )
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "4")
+    monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "auto")
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CACHE_DISK", "0")
+    monkeypatch.setattr(
+        sys, "argv",
+        ["bench", "splash", "--lanes", "3", "--kv", "bf16", "--plan-only"],
+    )
+    benchmark.main()
+    output = capsys.readouterr().out
+    assert "'limit': 3" in output and "'kv_format': 'bf16'" in output
+    assert output.count("physical: backend=splash") == 2
