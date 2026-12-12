@@ -8,7 +8,6 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
-from helpers.sessions import TOKENIZER
 
 from quail.backends.base import GpuContext
 from quail.backends.quail import worker
@@ -45,6 +44,7 @@ def booted(monkeypatch):
     install_fake_torch(monkeypatch)
     monkeypatch.setattr(worker, "set_gpu_index", lambda index: None)
     monkeypatch.setattr(worker, "say", lambda message: None)
+    monkeypatch.setattr(worker, "resolve_model_path", lambda *a, **k: "")
     for name in ("load_model", "AnswerRows", "KVArena", "AsyncAnswers"):
         monkeypatch.setattr(worker, name, lambda *a, **k: SimpleNamespace())
     monkeypatch.setattr(worker, "build_pipeline",
@@ -62,7 +62,7 @@ ENVELOPE = {
     "settings": {"chunk_tokens": 8192, "true_ids": [1], "false_ids": [2]},
 }
 SETUP = {"model": "qwen3-4b-fp8", "device": "h100-sxm", "backend": "quail",
-         "gpus": 1, "model_path": str(TOKENIZER), "extensions": [],
+         "gpus": 1, "model_path": None, "extensions": [],
          "writes_answers": False,
          **ENVELOPE["settings"]}
 
@@ -224,7 +224,6 @@ def test_a_failed_boot_releases_the_gpu_and_a_cold_boot_stays_out_of_collections
                         lambda self, writes_answers: (0.0, None))
     gpu, boot = worker._boot_gpu(None, backend, context, 100, [1], [2],
                                  writes_answers=False)
-    assert boot["kv_format"] == "bf16"
     assert boot["kind"] == "cold"
     again, boot = worker._boot_gpu(gpu, backend, context, 100, [1], [2],
                                    writes_answers=False)

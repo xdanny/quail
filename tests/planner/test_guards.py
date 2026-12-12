@@ -360,23 +360,25 @@ def test_explain_says_which_rows_an_or_asks(session):
 
 
 def test_stock_vllm_refuses_a_guarded_classification_and_a_guarded_ai_filter():
-    session = quail.Session(
+    for config in (
         EngineConfig(gpus=1, model="qwen3-4b-fp8", backend="stock_vllm",
                      device="h100-sxm"),
-        tokenizer=TOKENIZER)
-    session.register("reviews",
-                     quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
-    plans = {
-        "precondition_needs_quail_backend": session.sql(
-            f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t "
-            "FROM reviews r").plan(),
-        "or_filter_needs_quail_backend": session.sql(
-            f"SELECT r.id FROM reviews r WHERE r.long OR {KIND}").plan(),
-    }
-    session.close()
-    for constraint, plan in plans.items():
-        assert isinstance(plan, Refusal), constraint
-        assert plan.constraint == constraint
+        EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"),
+    ):
+        session = quail.Session(config, tokenizer=TOKENIZER)
+        session.register("reviews",
+                         quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
+        plans = {
+            "precondition_needs_quail_backend": session.sql(
+                f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t "
+                "FROM reviews r").plan(),
+            "or_filter_needs_quail_backend": session.sql(
+                f"SELECT r.id FROM reviews r WHERE r.long OR {KIND}").plan(),
+        }
+        session.close()
+        for constraint, plan in plans.items():
+            assert isinstance(plan, Refusal), (config.backend, constraint)
+            assert plan.constraint == constraint
 
 
 

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from functools import partial
 from typing import Any, Mapping
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from quail.backends.base import GpuContext
-from quail.baselines.operators import (
+from quail.backends.request.operators import (
+    _generation_counts,
     allowed_members_by_anchor,
     answer_documents,
-    choose_documents,
     classification_rows,
     classify_documents,
     extract_fields,
@@ -26,7 +29,7 @@ from quail.baselines.operators import (
     text_value,
     token_list,
 )
-from quail.baselines.request_scheduling import (
+from quail.backends.request.scheduling import (
     NATIVE_COUNTERS,
     canvas_answer,
     run_join_grouped,
@@ -34,6 +37,8 @@ from quail.baselines.request_scheduling import (
     text_answer,
     true_bit,
 )
+from quail.common.expressions import PROBABILITIES_SUFFIX, accepts
+from quail.common.pairs import NULL_DOCUMENT
 from quail.execution.ids import document_ids, id_positions
 from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.execution.result import answer_values
@@ -51,12 +56,18 @@ class RequestModelExecution:
         self.documents = settings["documents"]
         self.document_texts = settings.get("document_texts", {})
         self.pairs = {}
+        self.columns = settings.get("column_tables", {})
+        self.temperature = context.model.answer_temperature
         true_ids = set(settings["true_ids"])
-        if hasattr(self.client, "score_options"):
+        if context.model.role == "decision":
+            self.sampling_params, self.read_answer = self.client.decision_readout(
+                settings["decision_offsets"])
+        elif hasattr(self.client, "score_options"):
             true = tuple(dict.fromkeys(settings["true_ids"]))
             false = tuple(dict.fromkeys(settings["false_ids"]))
             if not true or not false or set(true).intersection(false):
                 raise ValueError("boolean score options must be disjoint and nonempty")
+            self.true_ids, self.false_ids = true, false
             self.sampling_params = true + false
             self.read_answer = partial(scored_bit, true_ids=true, false_ids=false)
         elif context.model.canvas_tokens == 1:
@@ -67,12 +78,6 @@ class RequestModelExecution:
             self.read_answer = text_answer
         else:
             self.read_answer = partial(true_bit, true_ids=true_ids)
-        self.decides = context.model.role == "decision"
-        if self.decides:
-            from quail.baselines.vllm_decision import decision_bit, pooling_params
-
-            self.sampling_params = pooling_params(settings["decision_offsets"])
-            self.read_answer = decision_bit
         self.capacity = settings["capacity"]
         self.filter_submission = settings["filter_submission"]
         self.join_submission = settings["join_submission"]
@@ -81,9 +86,9 @@ class RequestModelExecution:
 
     def _classify(self, spec, bodies) -> dict:
         if hasattr(self.client, "classify"):
+            if spec.probabilities:
+                return self.client.classify(spec, bodies, temperature=self.temperature)
             return self.client.classify(spec, bodies)
-        if self.decides:
-            return choose_documents(self.client, spec, bodies)
         return classify_documents(self.client, spec, bodies)
 
     def _join_submission(self, prefixes) -> str:
@@ -127,14 +132,14 @@ class RequestModelExecution:
         steps = []
 
         self._execute_filters(node, survivors, outputs, steps)
-        self._execute_classifications(node, survivors, outputs, steps)
-        self._execute_joins(node, survivors, outputs, steps)
-        self._execute_joined_classifications(node, survivors, outputs, steps)
-        if self.answer_submission in ("operator-at-a-time", "shuffled"):
-            self._execute_answers(node, survivors, outputs, steps)
-        else:
-            self._execute_extractions(node, survivors, outputs, steps)
-            self._execute_maps(node, survivors, outputs, steps)
+        before = {(test.alias, ref.column) for test in node.column_tests
+                  if test.before_joins for ref in test.condition.references}
+        for early in (True, False):
+            if not early:
+                self._execute_joins(node, survivors, outputs, steps)
+                self._execute_joined_classifications(node, survivors, outputs, steps)
+            self._execute_columns(node, survivors, outputs, steps, before, early)
+            self._column_filters(node, survivors, outputs, early)
 
         for alias in node.aliases:
             outputs[f"rows:{alias}"] = Rows({alias: document_ids(survivors[alias])})
@@ -171,7 +176,7 @@ class RequestModelExecution:
     def _execute_filters(self, node, survivors, outputs, steps):
         """Submit filters and collect their answers."""
         for filter_index, spec in enumerate(node.filters):
-            document_ids = list(survivors[spec.alias])
+            document_ids = self._present(spec.alias, survivors)
             bodies = [
                 token_list(node.preamble_token_ids)
                 + token_list(self.documents[spec.alias][document])
@@ -198,6 +203,7 @@ class RequestModelExecution:
                     bodies,
                     spec.question_token_ids,
                     self.read_answer,
+                    negated=spec.negated,
                     body_texts=body_texts,
                     question_texts=question_texts,
                 )
@@ -209,6 +215,7 @@ class RequestModelExecution:
                     spec.question_token_ids,
                     self.read_answer,
                     f"filter-{filter_index}-{spec.alias}",
+                    negated=spec.negated,
                     body_texts=body_texts,
                     question_texts=question_texts,
                 )
@@ -237,11 +244,140 @@ class RequestModelExecution:
                 document_cap=result["doc_cap"],
             ))
 
-    def _execute_classifications(self, node, survivors, outputs, steps):
-        """Submit classifications and collect their answers."""
-        for spec in node.classifies:
-            if spec.partner is not None:
+    def _execute_columns(self, node, survivors, outputs, steps, before, early):
+        def needed(spec):
+            names = (spec.output, getattr(spec, "span_output", spec.output),
+                     spec.output + PROBABILITIES_SUFFIX)
+            return any((spec.alias, name) in before for name in names)
+
+        def before_joins(spec):
+            if needed(spec):
+                return True
+            return not spec.above_joins and bool(
+                node.joins or getattr(spec, "tests", ()) or not before)
+
+        classifies = [spec for spec in node.classifies if spec.partner is None
+                      and before_joins(spec) == early]
+        self._execute_classifications(node, classifies, survivors, outputs, steps)
+        for spec in node.scores:
+            if spec.condition is None and before_joins(spec) == early:
+                self._score(spec, survivors, outputs, steps)
+        extracts = [spec for spec in node.extracts if needed(spec) == early]
+        maps = [spec for spec in node.maps if needed(spec) == early]
+        if self.answer_submission in ("operator-at-a-time", "shuffled"):
+            self._execute_answers(node, [*extracts, *maps], survivors, outputs, steps)
+        else:
+            self._execute_extractions(node, extracts, survivors, outputs, steps)
+            self._execute_maps(node, maps, survivors, outputs, steps)
+
+    def _column_filters(self, node, survivors, outputs, early):
+        for test in node.column_tests:
+            if test.before_joins != early:
                 continue
+            alias = test.alias
+            ids = document_ids(survivors[alias])
+            columns = {}
+            for ref in test.condition.references:
+                name = ref.column
+                for rows in outputs.values():
+                    if (isinstance(rows, Rows) and rows.aliases == (alias,)
+                            and name in rows.column_names):
+                        positions = pc.index_in(ids, value_set=rows.ids[alias])
+                        columns[name] = pc.take(rows.column(name), positions)
+                        break
+                else:
+                    columns[name] = pc.take(self.columns[alias].column(name), ids)
+            mask = accepts(test.condition, pa.table(columns))
+            bits = {(document, 0): keep for document, keep in
+                    zip(survivors[alias], mask.to_pylist(), strict=True)}
+            port = f"column_filter_answers:{alias}"
+            table = filter_answers(alias, [test.position], bits)
+            outputs[port] = (pa.concat_tables([outputs[port], table])
+                             if port in outputs else table)
+            survivors[alias] = ids.filter(mask).to_pylist()
+
+    def _present(self, alias, survivors):
+        ids = survivors[alias]
+        table = self.columns.get(alias)
+        if table is None or NULL_DOCUMENT not in table.column_names:
+            return ids
+        ids = document_ids(ids)
+        present = pc.invert(pc.take(table.column(NULL_DOCUMENT), ids))
+        return ids.filter(present).to_pylist()
+
+    def _pairs(self, spec, survivors, outputs):
+        left, right = survivors[spec.alias], survivors[spec.partner]
+        position = spec.join_written_position
+        table = outputs.get(f"join_answers:{position}")
+        if table is not None:
+            table = table.filter(answer_values(table))
+        else:
+            table = self.pairs.get(position)
+        if table is None:
+            return list(itertools.product(left, right))
+        kept = table.filter(pc.and_(
+            pc.is_in(table.column(spec.alias), value_set=document_ids(left)),
+            pc.is_in(table.column(spec.partner), value_set=document_ids(right))))
+        return list(zip(kept.column(spec.alias).to_pylist(),
+                        kept.column(spec.partner).to_pylist(), strict=True))
+
+    def _score(self, spec, survivors, outputs, steps):
+        started = time.perf_counter()
+        if spec.partner is None:
+            pairs = [(document,) for document in survivors[spec.alias]]
+        else:
+            pairs = self._pairs(spec, survivors, outputs)
+        aliases = (spec.alias,) if spec.partner is None else (spec.alias, spec.partner)
+        ids = {alias: document_ids([pair[index] for pair in pairs])
+               for index, alias in enumerate(aliases)}
+        present = pa.array([True] * len(pairs), pa.bool_())
+        for alias, documents in ids.items():
+            table = self.columns.get(alias)
+            if table is not None and NULL_DOCUMENT in table.column_names:
+                absent = pc.take(table.column(NULL_DOCUMENT), documents)
+                absent = absent.combine_chunks()
+                present = pc.and_(present, pc.invert(absent))
+        asked = list(itertools.compress(pairs, present.to_pylist()))
+        prompts, heads, groups = [], [], []
+        for pair in asked:
+            left = pair[0]
+            tokens = (list(spec.preamble_token_ids)
+                      + token_list(self.documents[spec.alias][left])
+                      + list(spec.middle_token_ids))
+            heads.append(len(tokens))
+            groups.append(left)
+            if spec.partner is not None:
+                tokens.extend(token_list(self.documents[spec.partner][pair[1]]))
+            tokens.extend(spec.tail_token_ids)
+            prompts.append({"prompt_token_ids": tokens})
+        results = self.client.score_options(
+            prompts, self.sampling_params, heads, groups) if prompts else []
+        scores = []
+        for result in results:
+            yes = max(result.logits[token] for token in self.true_ids)
+            no = max(result.logits[token] for token in self.false_ids)
+            margin = (yes - no) / self.temperature
+            scores.append(float(np.float32(1 / (1 + math.exp(min(709, -margin))))))
+        values = pa.array(scores, pa.float64())
+        if spec.condition is not None:
+            pairs = asked
+            ids = {alias: documents.filter(present) for alias, documents in ids.items()}
+        elif len(asked) != len(pairs):
+            values = pc.replace_with_mask(pa.nulls(len(pairs), values.type),
+                                          present, values)
+        scored = Rows(ids, pa.table({spec.output: values}))
+        outputs[f"score_answers:{spec.output}"] = scored
+        result = dict(requests=len(results), wall_s=time.perf_counter() - started,
+                      **_generation_counts(results))
+        if spec.condition is None:
+            steps.append(request_step(result, kind="score", alias=spec.alias,
+                                      partner=spec.partner, output=spec.output,
+                                      num_in=len(asked), num_out=len(asked)))
+        return pairs, scored, result
+
+    def _execute_classifications(self, node, specs, survivors, outputs, steps):
+        """Submit classifications and collect their answers."""
+        for spec in specs:
             document_ids = list(survivors[spec.alias])
             result = self._classify(
                 spec, [
@@ -249,7 +385,7 @@ class RequestModelExecution:
                     + token_list(self.documents[spec.alias][document])
                     for document in document_ids])
             labels = classification_rows(
-                spec, {spec.alias: document_ids}, result["labels"])
+                spec, {spec.alias: document_ids}, result)
             outputs[f"label_answers:{spec.output}"] = labels
             labeled = list(zip(labels.ids[spec.alias].to_pylist(),
                                labels.column(spec.output).to_pylist()))
@@ -280,125 +416,25 @@ class RequestModelExecution:
 
     def _execute_joins(self, node, survivors, outputs, steps):
         """Submit joins and collect their answers."""
+        scores = {score.join_written_position: score for score in node.scores
+                  if score.condition is not None}
         for spec in node.joins:
-            alias_documents = {
-                alias: list(survivors[alias]) for alias in spec.aliases
-            }
-            if spec.anchor is not None:
-                anchor = spec.anchor
+            if score := scores.get(spec.written_position):
+                pairs, scored, result = self._score(score, survivors, outputs, steps)
+                bits = accepts(score.condition, scored).to_pylist()
+                anchor, partners = score.alias, (score.partner,)
+                submission = "anchor-major"
             else:
-                anchor = max(
-                    spec.aliases,
-                    key=lambda alias: (
-                        sum(
-                            len(self.documents[alias][document])
-                            for document in alias_documents[alias]
-                        ) / max(1, len(alias_documents[alias]))
-                    ),
-                )
-            partners = tuple(
-                alias for alias in spec.aliases if alias != anchor
-            )
-            labels = dict(spec.label_token_ids)
-            frames = dict(spec.frame_token_ids)
-            anchor_ids = alias_documents[anchor]
-            preamble = token_list(node.preamble_token_ids)
-            prefixes = [
-                preamble
-                + token_list(self.documents[anchor][document])
-                + token_list(frames[anchor])
-                for document in anchor_ids
-            ]
-            members = list(itertools.product(
-                *(alias_documents[alias] for alias in partners)
-            ))
-            suffixes = []
-            prefix_texts = None
-            suffix_texts = None
-            if self.submit_text:
-                labels_text = dict(spec.label_texts)
-                frames_text = dict(spec.frame_texts)
-                if (
-                    any(alias not in self.document_texts for alias in spec.aliases)
-                    or set(labels_text) != set(spec.aliases)
-                    or set(frames_text) != set(spec.aliases)
-                ):
-                    raise ValueError("vLLM text prompts are missing join text")
-                prefix_texts = [
-                    node.preamble_text
-                    + text_value(self.document_texts[anchor], document)
-                    + frames_text[anchor]
-                    for document in anchor_ids
-                ]
-                suffix_texts = []
-            for member in members:
-                suffix = []
-                suffix_text = ""
-                for alias, document in zip(partners, member):
-                    suffix.extend(token_list(labels[alias]))
-                    suffix.extend(token_list(
-                        self.documents[alias][document]
-                    ))
-                    if suffix_texts is not None:
-                        suffix_text += labels_text[alias]
-                        suffix_text += text_value(
-                            self.document_texts[alias], document
-                        )
-                suffix.extend(token_list(spec.tail_token_ids))
-                suffixes.append(suffix)
-                if suffix_texts is not None:
-                    suffix_texts.append(suffix_text + spec.tail_text)
-            allowed = None
-            request_pairs = None
-            if spec.written_position in self.pairs:
-                allowed = allowed_members_by_anchor(
-                    anchor, partners, anchor_ids, members,
-                    self.pairs[spec.written_position])
-                request_pairs = [
-                    (anchor_index, member_index)
-                    for anchor_index, mine in enumerate(allowed)
-                    for member_index in mine
-                ]
-
-            submission = self._join_submission(prefixes)
-            if prefixes and suffixes and request_pairs != []:
-                result = run_join_grouped(
-                    self.client,
-                    self.sampling_params,
-                    prefixes,
-                    suffixes,
-                    self.read_answer,
-                    submission=submission,
-                    pairs=request_pairs,
-                    prefix_texts=prefix_texts,
-                    suffix_texts=suffix_texts,
-                )
-                answers = [bool(answer) for answer in result["answers"]]
-            else:
-                result = {
-                    "wall": 0.0,
-                    "fresh_tokens": 0,
-                    "cached_tokens": 0,
-                    "prompt_tokens": 0,
-                }
-                answers = []
-
-            rows = []
-            for anchor_index, anchor_id in enumerate(anchor_ids):
-                mine = (range(len(members)) if allowed is None
-                        else allowed[anchor_index])
-                for member_index in mine:
-                    by_alias = {anchor: anchor_id}
-                    by_alias.update(zip(partners, members[member_index]))
-                    rows.append(tuple(by_alias[alias] for alias in spec.aliases))
+                pairs, bits, result, anchor, partners, submission = self._join(
+                    node, spec, survivors)
             outputs[f"join_answers:{spec.written_position}"] = join_answers(
                 spec,
-                rows,
-                answers,
+                pairs,
+                bits,
                 anchor,
                 partners,
             )
-            true_rows = [row for row, answer in zip(rows, answers) if answer]
+            true_rows = [row for row, answer in zip(pairs, bits) if answer]
             if spec.semantics == "full":
                 for alias_index, alias in enumerate(spec.aliases):
                     survivors[alias] = sorted({
@@ -420,19 +456,127 @@ class RequestModelExecution:
                 anchor=anchor,
                 partners=list(partners),
                 submission=submission,
-                pairs=len(rows),
+                pairs=len(pairs),
                 true_pairs=len(true_rows),
             ))
+
+    def _join(self, node, spec, survivors):
+        alias_documents = {
+            alias: self._present(alias, survivors) for alias in spec.aliases
+        }
+        if spec.anchor is not None:
+            anchor = spec.anchor
+        else:
+            anchor = max(
+                spec.aliases,
+                key=lambda alias: (
+                    sum(
+                        len(self.documents[alias][document])
+                        for document in alias_documents[alias]
+                    ) / max(1, len(alias_documents[alias]))
+                ),
+            )
+        partners = tuple(
+            alias for alias in spec.aliases if alias != anchor
+        )
+        label_tokens = dict(spec.label_token_ids)
+        frames = dict(spec.frame_token_ids)
+        anchor_ids = alias_documents[anchor]
+        preamble = token_list(node.preamble_token_ids)
+        prefixes = [
+            preamble
+            + token_list(self.documents[anchor][document])
+            + token_list(frames[anchor])
+            for document in anchor_ids
+        ]
+        members = list(itertools.product(
+            *(alias_documents[alias] for alias in partners)
+        ))
+        suffixes = []
+        prefix_texts = None
+        suffix_texts = None
+        if self.submit_text:
+            labels_text = dict(spec.label_texts)
+            frames_text = dict(spec.frame_texts)
+            if (
+                any(alias not in self.document_texts for alias in spec.aliases)
+                or set(labels_text) != set(spec.aliases)
+                or set(frames_text) != set(spec.aliases)
+            ):
+                raise ValueError("vLLM text prompts are missing join text")
+            prefix_texts = [
+                node.preamble_text
+                + text_value(self.document_texts[anchor], document)
+                + frames_text[anchor]
+                for document in anchor_ids
+            ]
+            suffix_texts = []
+        for member in members:
+            suffix = []
+            suffix_text = ""
+            for alias, document in zip(partners, member):
+                suffix.extend(token_list(label_tokens[alias]))
+                suffix.extend(token_list(
+                    self.documents[alias][document]
+                ))
+                if suffix_texts is not None:
+                    suffix_text += labels_text[alias]
+                    suffix_text += text_value(
+                        self.document_texts[alias], document
+                    )
+            suffix.extend(token_list(spec.tail_token_ids))
+            suffixes.append(suffix)
+            if suffix_texts is not None:
+                suffix_texts.append(suffix_text + spec.tail_text)
+        allowed = None
+        request_pairs = None
+        if spec.written_position in self.pairs:
+            allowed = allowed_members_by_anchor(
+                anchor, partners, anchor_ids, members,
+                self.pairs[spec.written_position])
+            request_pairs = [
+                (anchor_index, member_index)
+                for anchor_index, mine in enumerate(allowed)
+                for member_index in mine
+            ]
+        submission = self._join_submission(prefixes)
+        if prefixes and suffixes and request_pairs != []:
+            result = run_join_grouped(
+                self.client,
+                self.sampling_params,
+                prefixes,
+                suffixes,
+                self.read_answer,
+                submission=submission,
+                pairs=request_pairs,
+                prefix_texts=prefix_texts,
+                suffix_texts=suffix_texts,
+            )
+            bits = [bool(answer) for answer in result["answers"]]
+        else:
+            result = {
+                "wall": 0.0,
+                "fresh_tokens": 0,
+                "cached_tokens": 0,
+                "prompt_tokens": 0,
+            }
+            bits = []
+        pairs = []
+        for anchor_index, anchor_id in enumerate(anchor_ids):
+            mine = (range(len(members)) if allowed is None
+                    else allowed[anchor_index])
+            for member_index in mine:
+                by_alias = {anchor: anchor_id}
+                by_alias.update(zip(partners, members[member_index]))
+                pairs.append(tuple(by_alias[alias] for alias in spec.aliases))
+        return pairs, bits, result, anchor, partners, submission
 
     def _execute_joined_classifications(self, node, survivors, outputs, steps):
         """Submit joined classifications and collect their answers."""
         for spec in node.classifies:
             if spec.partner is None:
                 continue
-            answers = outputs[f"join_answers:{spec.join_written_position}"]
-            kept = answers.filter(answer_values(answers))
-            pairs = list(zip(kept.column(spec.alias).to_pylist(),
-                             kept.column(spec.partner).to_pylist()))
+            pairs = self._pairs(spec, survivors, outputs)
             note, partner_label = (
                 token_list(ids) for ids in spec.join_layout_token_ids)
             result = self._classify(
@@ -443,8 +587,8 @@ class RequestModelExecution:
                     + token_list(self.documents[spec.partner][partner])
                     for anchor, partner in pairs])
             labels = classification_rows(
-                spec, {spec.alias: kept.column(spec.alias),
-                       spec.partner: kept.column(spec.partner)}, result["labels"])
+                spec, {spec.alias: [left for left, _ in pairs],
+                       spec.partner: [right for _, right in pairs]}, result)
             outputs[f"label_answers:{spec.output}"] = labels
             steps.append(request_step(result,
                 kind="classify",
@@ -487,28 +631,28 @@ class RequestModelExecution:
                    ([preamble_text + text for text in document_texts]
                     if self.submit_text else None))
 
-    def _execute_extractions(self, node, survivors, outputs, steps):
+    def _execute_extractions(self, node, specs, survivors, outputs, steps):
         """Submit extractions and collect their answers."""
         for alias, specs, ids, texts, bodies, body_texts in self._answer_groups(
-                node, node.extracts, survivors, "AI.EXTRACT"):
+                node, specs, survivors, "AI.EXTRACT"):
             results = extract_fields(self.client, specs, bodies, texts,
                                      body_texts=body_texts)
             for spec, result in zip(specs, results):
                 self._extracted(alias, spec, ids, result, outputs, steps)
 
-    def _execute_maps(self, node, survivors, outputs, steps):
+    def _execute_maps(self, node, specs, survivors, outputs, steps):
         """Submit every map's prompts and collect the answers."""
         for alias, specs, ids, _, bodies, body_texts in self._answer_groups(
-                node, node.maps, survivors, "AI.MAP"):
+                node, specs, survivors, "AI.MAP"):
             results = map_documents(self.client, specs, bodies, body_texts,
                                     submission=self.answer_submission)
             for spec, result in zip(specs, results):
                 self._mapped(alias, spec, ids, result, outputs, steps)
 
-    def _execute_answers(self, node, survivors, outputs, steps):
+    def _execute_answers(self, node, specs, survivors, outputs, steps):
         """Submit each document's extraction and map prompts in one generate call."""
         for alias, specs, ids, texts, bodies, body_texts in self._answer_groups(
-                node, [*node.extracts, *node.maps], survivors,
+                node, specs, survivors,
                 "AI.EXTRACT and AI.MAP"):
             extracts = [spec for spec in specs
                         if isinstance(spec, RequestExtractSpec)]

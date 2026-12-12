@@ -7,6 +7,7 @@ from .base import (
     ModelExecution,
 )
 from .quail import QuailBackend, QuailModelExecution
+from .splash import SplashEngine, splash_backend
 
 __all__ = [
     "BackendExecutionContext",
@@ -15,4 +16,6 @@ __all__ = [
     "ModelExecution",
     "QuailBackend",
     "QuailModelExecution",
+    "SplashEngine",
+    "splash_backend",
 ]

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import heapq
 import importlib
 import importlib.util
+import itertools
 import json
 import math
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -18,22 +22,29 @@ from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Thread
+from threading import Lock, Thread
 from types import SimpleNamespace
 from typing import BinaryIO
 
+import numpy as np
 from gigatoken import Tokenizer
 
-from quail.backends.hardware import mlx_support, native_kv
-from quail.baselines.operators import _generation_counts
-from quail.baselines.request import RequestBackend
-from quail.baselines.splash_constraints import (
+from quail.backends.hardware import native_kv, splash_support
+from quail.backends.request import RequestBackend
+from quail.backends.request.operators import _generation_counts
+from quail.backends.splash.constraints import (
     CopyVocabulary,
     DocumentCopyMaskProvider,
     LabelTrieMaskProvider,
 )
-from quail.specs import SupportResult
-from quail.specs.mlx import draft_directory, model_directory, model_tokenizer_file
+from quail.specs import MODELS, SupportResult
+from quail.specs.files import (
+    model_tokenizer_file,
+    splash_draft_directory,
+    splash_installed_assembly,
+    splash_model_directory,
+    tokenizer_file_in,
+)
 
 
 def splash_root():
@@ -79,11 +90,19 @@ def _setting(name, default):
     return os.environ.get("QUAIL_SPLASH_" + name, default)
 
 
-def _model_directory(root, target, spec):
+def _assembly(spec, target):
     if assembly := _setting("MODEL_DIR", ""):
         return Path(assembly).expanduser()
+    if not target.is_dir():
+        return splash_installed_assembly(spec)
+    return None
+
+
+def _model_directory(root, target, spec):
+    if assembly := _assembly(spec, target):
+        return assembly
     command = [root / "python/bin/python3", "-B", "-P", "-m", "install.local", target]
-    if draft := draft_directory(spec, target):
+    if draft := splash_draft_directory(spec, target):
         command.extend(["--draft-model", draft])
     prepared = subprocess.run(
         command,
@@ -120,9 +139,9 @@ _CACHED_STATES = frozenset({"", "int8", "exact"})
 _MAX_CONTEXT_TOKENS = 1048576
 
 
-def _parse_int_or_auto(name, value, *, minimum=1, allow_auto=True):
+def _parse_int_or_auto(name, value, *, minimum=1, maximum=(1 << 63) - 1):
     text = str(value).strip()
-    if allow_auto and text.lower() == "auto":
+    if text.lower() == "auto":
         return "auto"
     try:
         parsed = int(text)
@@ -130,24 +149,25 @@ def _parse_int_or_auto(name, value, *, minimum=1, allow_auto=True):
         raise ValueError(f"invalid QUAIL_SPLASH_{name}: {value!r}") from exc
     if parsed < minimum:
         raise ValueError(f"QUAIL_SPLASH_{name} must be >= {minimum}, got {parsed}")
+    if parsed > maximum:
+        raise ValueError(f"QUAIL_SPLASH_{name} must be <= {maximum}, got {parsed}")
     return str(parsed)
 
 
-def _head_enabled():
-    raw_head = str(_setting("HEAD_TOKENS", "1")).strip().lower()
-    if raw_head in ("1", "true"):
+def _boolean(name):
+    value = _setting(name, "1").strip().lower()
+    if value in ("1", "true"):
         return True
-    elif raw_head in ("0", "false"):
+    if value in ("0", "false"):
         return False
-    else:
-        raise ValueError(f"invalid QUAIL_SPLASH_HEAD_TOKENS: {raw_head!r}")
+    raise ValueError(f"invalid QUAIL_SPLASH_{name}: {value!r}")
 
 
 def launch_options(model, device):
-    support = mlx_support(model, device, 1, "Splash")
+    support = splash_support(model, device, 1)
     if not support.supported:
         raise ValueError(support.reason)
-    raw_limit = _setting("MAX_CONCURRENT", device.mlx_max_concurrent or 1)
+    raw_limit = _setting("MAX_CONCURRENT", device.splash_max_concurrent or 1)
     try:
         limit = min(8, max(1, int(raw_limit)))
     except ValueError as exc:
@@ -161,19 +181,15 @@ def launch_options(model, device):
         raise ValueError(f"invalid QUAIL_SPLASH_CACHED_STATES: {cached_states!r}")
     default_context = str(_MAX_CONTEXT_TOKENS) if kv_format == "nvfp4" else "auto"
     max_context = _parse_int_or_auto(
-        "MAX_CONTEXT", _setting("MAX_CONTEXT", default_context), minimum=1
+        "MAX_CONTEXT", _setting("MAX_CONTEXT", default_context),
+        maximum=_MAX_CONTEXT_TOKENS,
     )
-    if max_context != "auto" and int(max_context) > _MAX_CONTEXT_TOKENS:
-        raise ValueError(
-            f"QUAIL_SPLASH_MAX_CONTEXT must be <= {_MAX_CONTEXT_TOKENS}, "
-            f"got {max_context}"
-        )
-    default_memory = device.mlx_memory_bytes or "auto"
+    default_memory = device.splash_memory_bytes or "auto"
     max_memory = _parse_int_or_auto(
         "MAX_MEMORY", _setting("MAX_MEMORY", default_memory), minimum=1
     )
     max_cache_disk = _parse_int_or_auto(
-        "MAX_CACHE_DISK", _setting("MAX_CACHE_DISK", 17179869184), minimum=0
+        "MAX_CACHE_DISK", _setting("MAX_CACHE_DISK", 0), minimum=0
     )
     raw_spacing = _setting("CACHE_HISTORY_SPACING", 8192)
     try:
@@ -186,6 +202,11 @@ def launch_options(model, device):
         raise ValueError(
             f"QUAIL_SPLASH_CACHE_HISTORY_SPACING must be >= 1, got {spacing}"
         )
+    if spacing > _MAX_CONTEXT_TOKENS:
+        raise ValueError(
+            f"QUAIL_SPLASH_CACHE_HISTORY_SPACING must be <= {_MAX_CONTEXT_TOKENS}, "
+            f"got {spacing}"
+        )
     spacing = max(4096, spacing)
     return {
         "limit": limit,
@@ -196,7 +217,8 @@ def launch_options(model, device):
         "max_memory": max_memory,
         "max_cache_disk": max_cache_disk,
         "spacing": spacing,
-        "head_enabled": _head_enabled(),
+        "head_enabled": _boolean("HEAD_TOKENS"),
+        "isolate_queries": _boolean("ISOLATE_QUERIES"),
     }
 
 
@@ -243,19 +265,19 @@ def _spawn(command, record, children, stderr_tail=None):
         pass_fds=(record.fileno(),),
         env=dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1"),
     )
-    tail = stderr_tail if stderr_tail is not None else deque(maxlen=64)
-    drainer = Thread(
-        target=_drain_stderr,
-        args=(process.stderr, tail),
-        name="quail-splash-stderr",
-        daemon=True,
-    )
     try:
+        tail = stderr_tail if stderr_tail is not None else deque(maxlen=64)
+        drainer = Thread(
+            target=_drain_stderr,
+            args=(process.stderr, tail),
+            name="quail-splash-stderr",
+            daemon=True,
+        )
         drainer.start()
+        children.callback(_reap, process, drainer)
     except BaseException:
         _reap(process)
         raise
-    children.callback(_reap, process, drainer)
     return process
 
 
@@ -330,6 +352,7 @@ class SplashClient:
         expected_vocab=0,
         expected_stops=(),
         head_enabled=None,
+        isolate_queries=True,
     ):
         self.wire, self.native, self.runtime = wire, native, runtime
         self.resources = resources
@@ -350,9 +373,36 @@ class SplashClient:
         ):
             raise ValueError(f"incompatible Splash Ready: {ready!r}")
         self.limit = min(limit, ready.max_concurrent_requests)
-        self.head_enabled = _head_enabled() if head_enabled is None else head_enabled
+        self.head_enabled = (
+            _boolean("HEAD_TOKENS") if head_enabled is None else head_enabled
+        )
+        self.isolate_queries = isolate_queries
+        self._salt_lock = Lock()
+        self._salt_prefix = secrets.randbits(64) << 64
+        self._salt_counter = itertools.count(1)
+        self.cache_salt = 0
         self.special_ids = set(tokenizer._special_tokens().values())
-        self.copy_vocab = None
+        self.copy_vocab = CopyVocabulary(
+            self.tokenizer, self.special_ids.union(self.ready.stop_token_ids)
+        )
+
+    def _next_salt(self) -> int:
+        if not self.isolate_queries:
+            self.cache_salt = 0
+            return 0
+        with self._salt_lock:
+            salt = self._salt_prefix | next(self._salt_counter)
+            self.cache_salt = salt
+            return salt
+
+    def reset_prefix_cache(self) -> bool:
+        self._next_salt()
+        return True
+
+    def for_region(self):
+        region = copy.copy(self)
+        region.cache_salt = self._next_salt()
+        return region
 
     def is_healthy(self):
         return bool(getattr(self.runtime, "ready", True))
@@ -380,7 +430,7 @@ class SplashClient:
             score_tokens=item.options,
             generation_prompt_tokens=0,
             flags=wire.RequestFlag(0),
-            cache_salt=0,
+            cache_salt=self.cache_salt,
             head_tokens=item.head
             if self.head_enabled and item.head < len(item.prompt)
             else 0,
@@ -407,6 +457,10 @@ class SplashClient:
             done = call.result()
             if call.callback_error:
                 raise call.callback_error
+            if getattr(done, "bounded", False):
+                raise RuntimeError(
+                    "Splash truncated a request at an engine memory or cache limit"
+                )
             if done.reason == wire.FinishReason.CANCELLED:
                 raise RuntimeError("Splash cancelled a request")
             if start is None or done.prompt_tokens != len(item.prompt):
@@ -547,32 +601,54 @@ class SplashClient:
             ]
         )
 
-    def classify(self, spec, bodies):
+    def _label_probabilities(self, trie, labels, prompts, bodies, temperature):
+        outputs = []
+        paths = {(): np.ones(len(prompts))}
+        weights = {label: np.zeros(len(prompts)) for label in labels}
+        for prefix in sorted(trie.children, key=len):
+            children, terminal = trie.choices(prefix)
+            stops = tuple(trie.stops) if terminal else ()
+            options = (*children, *stops)
+            if len(options) == 1:
+                paths[children[options[0]]] = paths[prefix]
+                continue
+            logits = {}
+            for start in range(0, len(options), 255):
+                batch = options[start:start + 255]
+                if len(batch) == 1:
+                    batch = options[-2:]
+                results = self.score_options(
+                    [{"prompt_token_ids": prompt + prefix} for prompt in prompts],
+                    batch, map(len, bodies), range(len(bodies)))
+                outputs.extend(results)
+                for token in batch:
+                    logits[token] = np.array([out.logits[token] for out in results])
+            scores = np.stack([logits[token] for token in options]) / temperature
+            scores = np.exp(scores - scores.max(axis=0))
+            shares = paths[prefix] * scores / scores.sum(axis=0)
+            for path, share in zip(children.values(), shares):
+                paths[path] = share
+            if terminal:
+                paths[prefix] = shares[len(children):].sum(axis=0)
+        for path, label in trie.labels.items():
+            weights[label] = np.maximum(weights[label], paths[path])
+        probabilities = np.stack(list(weights.values()), axis=1)
+        return outputs, probabilities / probabilities.sum(axis=1, keepdims=True)
+
+    def classify(self, spec, bodies, *, temperature=1.0):
         started = time.perf_counter()
         trie = LabelTrieMaskProvider(spec, self.tokenizer, self.ready, self.special_ids)
         longest = max(map(len, trie.labels))
-        options = tuple(path[0] for path in trie.labels)
         prompts = [tuple(body) + tuple(spec.tail_token_ids) for body in bodies]
+        probabilities = None
         if len(spec.labels) == 1:
             outputs = []
-            labels = list(spec.labels) * len(bodies)
-        elif longest == 1 and len(options) <= 255:
-            outputs = self.score_options(
-                [{"prompt_token_ids": prompt} for prompt in prompts],
-                options,
-                map(len, bodies),
-                range(len(bodies)),
-            )
-            by_label = defaultdict(list)
-            for path, label in trie.labels.items():
-                by_label[label].append(path[0])
-            labels = [
-                max(
-                    spec.labels,
-                    key=lambda label: max(output.logits[t] for t in by_label[label]),
-                )
-                for output in outputs
-            ]
+            predictions = list(spec.labels) * len(bodies)
+            probabilities = np.ones((len(bodies), 1))
+        elif spec.probabilities or (longest == 1 and len(trie.labels) <= 255):
+            outputs, probabilities = self._label_probabilities(
+                trie, spec.labels, prompts, bodies, temperature)
+            predictions = [spec.labels[index] for index in probabilities.argmax(axis=1)]
         else:
             outputs = self.run(
                 [
@@ -586,9 +662,10 @@ class SplashClient:
                     for index, (prompt, body) in enumerate(zip(prompts, bodies))
                 ]
             )
-            labels = [out.outputs[0].text for out in outputs]
+            predictions = [out.outputs[0].text for out in outputs]
         return dict(
-            labels=labels,
+            labels=predictions,
+            probabilities=probabilities,
             unmatched=0,
             requests=len(outputs),
             wall_s=time.perf_counter() - started,
@@ -596,10 +673,6 @@ class SplashClient:
         )
 
     def generate_fields(self, extracts, maps, bodies, texts):
-        if extracts and self.copy_vocab is None:
-            self.copy_vocab = CopyVocabulary(
-                self.tokenizer, self.special_ids.union(self.ready.stop_token_ids)
-            )
         specs = [*extracts, *maps]
         items = []
         for group, (body, text) in enumerate(zip(bodies, texts, strict=True)):
@@ -631,28 +704,119 @@ class PreparedModel:
     target: Path
 
 
+def _resolved_shards(target: Path) -> tuple[Path, ...]:
+    if not target.is_dir():
+        return ()
+    return tuple(sorted({path.resolve() for path in target.glob("*.safetensors")}))
+
+
+def _resolved_target(spec, assembly=None) -> Path:
+    chosen = assembly or _assembly(spec, splash_model_directory(spec))
+    if chosen:
+        assembly_path = Path(chosen).expanduser().resolve()
+        target = assembly_path / "target"
+        return target.resolve() if target.exists() else assembly_path
+    return splash_model_directory(spec).resolve()
+
+
+def _checkpoint_key(target: Path, fallback: Path) -> str:
+    shards = _resolved_shards(target)
+    digest = hashlib.sha256()
+    if shards:
+        for shard in shards:
+            digest.update(os.fsencode(shard))
+            digest.update(b"\0")
+    else:
+        base = target if target.exists() else fallback
+        digest.update(os.fsencode(base.resolve()))
+    return digest.hexdigest()[:16]
+
+
 def busy_checkpoint(spec, assembly=None):
-    """Check the selected weight shards before starting another Metal engine."""
+    """Check active Splash weight shards before starting another Metal engine."""
     if sys.platform != "darwin" or not shutil.which("lsof"):
         return None
-    assembly = assembly or _setting("MODEL_DIR", "")
-    target = (Path(assembly).expanduser() / "target" if assembly
-              else model_directory(spec, "splash"))
-    shards = sorted(path.resolve() for path in target.glob("*.safetensors"))
-    if shards and subprocess.run(["lsof", "-t", *shards], capture_output=True).stdout:
-        return (f"Another process has {spec.name} open. Unload the model "
-                "before starting another engine or connect to its Quail Server.")
+    candidates = [(spec, assembly)]
+    if "QUAIL_SPLASH_ORACLE" not in os.environ:
+        candidates.extend(
+            (other, None)
+            for other in MODELS.values()
+            if other.splash_kv_formats and other.name != spec.name
+        )
+    for candidate, chosen in candidates:
+        shards = _resolved_shards(_resolved_target(candidate, chosen))
+        if (
+            shards
+            and subprocess.run(["lsof", "-t", *shards], capture_output=True).stdout
+        ):
+            return (
+                f"Another process has {candidate.name} open. Unload the model "
+                "before starting another engine or connect to its Quail Server."
+            )
     return None
 
 
 def prepare_model(spec, resources):
     root = splash_root()
     native_modules(root)
-    target = model_directory(spec, "splash")
-    directory = _model_directory(root, target, spec)
+    raw_target = splash_model_directory(spec)
+    directory = _model_directory(root, raw_target, spec)
     assembly, record = _hold(directory, resources)
-    path = Path(model_tokenizer_file(spec, "splash"))
+    target = _resolved_target(spec, assembly)
+    path = (Path(tokenizer_file_in(assembly / "tokenizer"))
+            if not raw_target.is_dir() else Path(model_tokenizer_file(spec)))
     return PreparedModel(root, assembly, record, path, target)
+
+
+def _lock_checkpoint(spec, model, owned):
+    import fcntl
+
+    directory = Path(_setting("LOCK_DIR", "~/.cache/quail/locks")).expanduser()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = _checkpoint_key(model.target, model.assembly)
+    for lock_name in ("splash-engine", key):
+        lock = owned.enter_context((directory / f"{lock_name}.lock").open("a+b"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(
+                f"Another Quail process has {spec.name} or another Splash model open. "
+                "Close it or connect to its Quail Server."
+            ) from error
+
+
+def _stop_tokens(model):
+    for directory in (model.assembly / "target", model.assembly / "tokenizer",
+                      model.target):
+        config = directory / "generation_config.json"
+        if config.is_file():
+            stops = json.loads(config.read_text()).get("eos_token_id")
+            return (stops,) if isinstance(stops, int) else stops
+    return ()
+
+
+def _startup_error(stderr_tail, error=None):
+    lines = list(stderr_tail)[-5:]
+    if error is not None:
+        lines.insert(0, str(error))
+    detail = "; ".join(lines)
+    message = "Splash failed before Ready"
+    return RuntimeError(f"{message}: {detail}" if detail else message)
+
+
+def _warmup(client, allowed_ids):
+    valid_options = list(dict.fromkeys(
+        token for token in allowed_ids if 0 <= token < client.ready.vocabulary_size
+    ))
+    if len(valid_options) < 2:
+        return 0.0
+    started = time.perf_counter()
+    client.score_options(
+        [{"prompt_token_ids": [valid_options[0]]}], tuple(valid_options[:2]), [0], [0]
+    )
+    client.run([Submission((valid_options[0],), 0, 0, budget=1)])
+    client.reset_prefix_cache()
+    return time.perf_counter() - started
 
 
 class SplashEngine:
@@ -661,10 +825,56 @@ class SplashEngine:
     scores_labels = True
     reads_document_text = True
     requires_cuda = False
-    reset_cache_per_region = False
+    reset_cache_per_region = True
+
+    def runtime_key(self, model, device) -> tuple:
+        opts = launch_options(model, device)
+        try:
+            root = str(splash_root())
+        except FileNotFoundError:
+            root = os.getenv("QUAIL_SPLASH_ROOT", "")
+        raw_target = splash_model_directory(model)
+        assembly = _assembly(model, raw_target)
+        assembly_path = assembly.resolve() if assembly else None
+        target = (_resolved_target(model, assembly_path) if assembly
+                  else raw_target.resolve())
+        shards = tuple(str(path) for path in _resolved_shards(target))
+        draft_dir = (
+            assembly_path / "draft"
+            if assembly_path is not None
+            else splash_draft_directory(model, raw_target)
+        )
+        draft = (
+            str(draft_dir.resolve())
+            if draft_dir is not None and (assembly_path is None or draft_dir.exists())
+            else ""
+        )
+        draft_shards = (
+            tuple(str(path) for path in _resolved_shards(draft_dir))
+            if draft_dir is not None
+            else ()
+        )
+        cache_dir = str(
+            Path(
+                _setting("CACHE_DIR", f"~/.cache/quail/splash/{model.name}")
+            ).expanduser().resolve()
+        )
+        return (
+            self.kind,
+            model.name,
+            device.name,
+            tuple(sorted(opts.items())),
+            root,
+            str(target),
+            shards,
+            "" if assembly_path is None else str(assembly_path),
+            draft,
+            draft_shards,
+            cache_dir,
+        )
 
     def supports(self, model, device, gpus):
-        support = mlx_support(model, device, gpus, "Splash")
+        support = splash_support(model, device, gpus)
         if not support.supported:
             return support
         try:
@@ -678,37 +888,29 @@ class SplashEngine:
         limit = opts["limit"]
         with ExitStack() as owned:
             model = prepare_model(spec, owned)
+            _lock_checkpoint(spec, model, owned)
             if reason := busy_checkpoint(spec, model.assembly):
                 raise RuntimeError(reason)
             wire, native = native_modules(model.root)
             tokenizer = Tokenizer(str(model.tokenizer))
-            config = model.target / "generation_config.json"
-            stops = (
-                json.loads(config.read_text()).get("eos_token_id")
-                if config.is_file()
-                else ()
-            )
-            if isinstance(stops, int):
-                stops = (stops,)
+            stops = _stop_tokens(model)
             command = _command(model.root, model.assembly, spec.name, opts)
             children = owned.enter_context(ExitStack())
             stderr_tail = deque(maxlen=64)
             runtime = native.MultiplexedRuntime(
                 command,
-                pending_limit=limit,
+                pending_limit=max(64, 4 * limit),
                 process_factory=partial(
                     _spawn, command, model.record, children, stderr_tail
                 ),
             )
             owned.callback(runtime.close)
-            if not runtime.wait_ready():
-                detail = "; ".join(list(stderr_tail)[-5:])
-                msg = (
-                    f"Splash failed before Ready: {detail}"
-                    if detail
-                    else "Splash failed before Ready"
-                )
-                raise RuntimeError(msg)
+            try:
+                ok = runtime.wait_ready()
+            except Exception as error:
+                raise _startup_error(stderr_tail, error) from error
+            if not ok:
+                raise _startup_error(stderr_tail)
             client = SplashClient(
                 wire,
                 native,
@@ -719,7 +921,9 @@ class SplashEngine:
                 expected_vocab=spec.vocab,
                 expected_stops=stops,
                 head_enabled=opts["head_enabled"],
+                isolate_queries=opts["isolate_queries"],
             )
+            warm_s = _warmup(client, allowed_ids)
             client.resources = owned.pop_all()
         resources.callback(client.close)
         return {
@@ -727,10 +931,17 @@ class SplashEngine:
             "sampling_params": None,
             "capacity": {
                 "max_num_seqs": client.limit,
+                "requested_lanes": opts["limit"],
                 "kv_format": opts["kv_format"],
                 "max_context_tokens": client.ready.max_context_tokens,
+                "max_memory": opts["max_memory"],
+                "max_cache_disk": opts["max_cache_disk"],
+                "activations": opts["activations"],
+                "cached_states": opts["cached_states"],
+                "head_enabled": opts["head_enabled"],
+                "cache_isolated": opts["isolate_queries"],
             },
-        }, {"kind": "cold"}
+        }, {"kind": "cold", "kv_format": opts["kv_format"], "warm_s": round(warm_s, 4)}
 
 
 def splash_backend():

@@ -6,19 +6,22 @@ import os
 import time
 from contextlib import ExitStack, closing, contextmanager
 
-from quail.baselines.request import RequestBackend
-from quail.baselines.request_scheduling import (
+from quail.backends.hardware import cuda_support
+from quail.backends.request import RequestBackend
+from quail.backends.request.scheduling import (
     MAX_BATCHED_TOKENS,
     MAX_SEQUENCES,
     run_extract_fields,
     run_filter_sequence,
 )
+from quail.baselines.images import ImagePrompts
 from quail.common.budgets import GRAPH_TOKEN_BUCKETS, kv_pool_cap_tokens
-from quail.specs.base import DeviceSpec, ModelSpec
+from quail.specs.base import DeviceSpec, ModelSpec, SupportResult
 from quail.specs.files import resolve_model_path
 
 GPU_MEMORY_UTILIZATION = 0.91
 MAX_MODEL_LEN = -1
+UNSERVED_ARCHS = frozenset({"lfm3", "qwen4"})
 
 
 def gpu_memory_utilization(device: DeviceSpec | None,
@@ -232,6 +235,9 @@ class VLLMClient:
     def _render(self, prompt):
         return self.llm._preprocess_cmpl_one(self._prompt(prompt))
 
+    def bind_images(self, images):
+        self.images = ImagePrompts(images, self.image_pad_id()) if images else None
+
     def image_pad_id(self) -> int:
         """The id of the model's ``<|image_pad|>`` token."""
         return self.llm.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")
@@ -262,7 +268,7 @@ class VLLMClient:
         self.llm = None
 
     def run_filter_sequence(self, sampling_params, body_ids, question_ids,
-                         read_answer, *, tag="q", body_texts=None,
+                         read_answer, *, tag="q", negated=(), body_texts=None,
                          question_texts=None):
         """Pipeline filter stages through the engine's step loop."""
         return run_filter_sequence(
@@ -272,7 +278,7 @@ class VLLMClient:
             question_ids,
             self.capacity["kv_cache_size_tokens"],
             tag=tag,
-            read_answer=read_answer,
+            read_answer=read_answer, negated=negated,
             block_size=self.capacity["block_size"],
             max_num_seqs=self.capacity["max_num_seqs"],
             body_texts=body_texts,
@@ -310,9 +316,39 @@ class VLLMEngine:
     label = "vLLM"
     reads_document_text = True
     runtime_package = "vllm==0.29.0"
-    scores_labels = True
+    decodes_labels = True
     reads_logprobs = True
     roles = frozenset({"generative", "decision"})
+
+    def supports(self, model, device, gpus: int) -> SupportResult:
+        label = self.label
+        roles = self.roles
+        if model.role not in roles:
+            return SupportResult.reject(
+                f"{label} does not support model {model.name!r}: "
+                f"it serves {', '.join(sorted(roles))} models"
+            )
+        support = cuda_support(model, device, label)
+        if not support.supported:
+            return support
+        if gpus != 1:
+            return SupportResult.reject(
+                f"the {label} request backends use one model copy on one GPU"
+            )
+        if model.bidirectional:
+            return SupportResult.reject(
+                f"{label} does not support model {model.name!r}: it runs "
+                f"causal attention, not the {model.attention_mask} mask")
+        if model.arch in UNSERVED_ARCHS:
+            return SupportResult.reject(
+                f"{label} does not support model {model.name!r}: it has no "
+                f"model for architecture {model.arch!r}")
+        if model.canvas_tokens == 1 and not self.reads_logprobs:
+            return SupportResult.reject(
+                f"{label} does not support model {model.name!r}: its answer is "
+                f"read from the first canvas row's logprobs, which {label} "
+                f"does not return")
+        return SupportResult.accept()
 
     def llm_kwargs(self, spec, device: DeviceSpec | None = None) -> dict:
         """Return the LLM constructor arguments beyond the model name.

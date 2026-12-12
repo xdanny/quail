@@ -9,7 +9,7 @@ with the query ID and read the saved rows.
 
 ## Start the server
 
-From the checkout, choose one server command for your machine. The launchers build the selected environment with `uv`.
+Run one server command from the checkout. The launchers build the selected environment with `uv`.
 
 | Machine | Command |
 | --- | --- |
@@ -18,10 +18,10 @@ From the checkout, choose one server command for your machine. The launchers bui
 
 Both servers listen on `127.0.0.1:50051` by default. Run `tools/bench server --plan-only` from a second terminal to check connectivity and SQL planning without loading weights. Use `tools/bench server --rows 24` to run the queries.
 
-If you installed Quail directly, the underlying server command takes explicit model and device names. For example, on a Mac with Splash installed, run
+`quail-server` selects the backend from `--device`. The Mac command selects native Splash automatically.
 
 ```bash
-quail-server --backend splash --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+quail-server --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
 
 The server may print a Hugging Face download progress bar before the
@@ -32,12 +32,17 @@ startup line when the tokenizer cache is empty.
 | `--model` | Model run by the server. | Required |
 | `--device` | GPU type used by the server. | Required |
 | `--gpus` | Number of GPU workers and model copies. | `1` |
-| `--backend` | Execution backend. | `quail` |
+| `--backend` | Execution backend. | `splash` on Apple Silicon, `quail` on CUDA |
 | `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
 | `--data` | Directory for query records and finished rows. | `quail-server-data` |
 
-The server starts one worker per GPU. The first query loads the model.
-Later queries reuse the loaded model.
+The server starts one worker per GPU. The first AI query loads the model,
+and later queries reuse it.
+
+Splash isolates KV per model region by default (`QUAIL_SPLASH_ISOLATE_QUERIES=1`).
+Requests in one region can share prefixes. Set `QUAIL_SPLASH_ISOLATE_QUERIES=0` to allow reuse across
+regions and clients. Splash leaves persistent KV off by default
+(`QUAIL_SPLASH_MAX_CACHE_DISK=0`).
 
 ## Connect a Python client
 
@@ -141,8 +146,8 @@ no time limit when `timeout_s` is omitted. `run.result()` raises
 ## Wait for another query
 
 The server runs one query at a time. Other queries wait in submission
-order. `run.status()` returns `queued` while a query waits. Within each query,
-Splash can process several prompts concurrently. The server sets the limit with `--lanes`.
+order. `run.status()` returns `queued` while a query waits. Splash can process several prompts concurrently
+within each query. Set the limit with `tools/serve --lanes`.
 
 ## Restart the server
 

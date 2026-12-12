@@ -12,6 +12,7 @@ import pyarrow as pa
 
 from quail.api.execute import execute_query, stream_query, streams
 from quail.api.region_inputs import input_scans
+from quail.backends.hardware import effective_model
 from quail.common.expressions import CompileError, SimilarCallWarning
 from quail.common.pairs import columns_key
 from quail.common.tokens import ScanInput, TokenStore
@@ -60,8 +61,11 @@ def planning_settings(session, order: str | None) -> dict:
     """
     config = session.config
     backend = session.registry.backend(config.backend)
+    model = session.model
+    if config.backend == "splash":
+        model = effective_model(model, session.device)
     return {
-        "model": asdict(session.model),
+        "model": asdict(model),
         "device": asdict(session.device),
         "gpus": config.gpus, "canvas_draws": config.canvas_draws,
         "gpu_timing": config.gpu_timing,
@@ -533,6 +537,7 @@ class RegionQuery:
         if relation is None:
             relation = self._built_rows(tables, finished)
         result = QueryResult.from_table(relation, report=report)
+        result.planning_s = self.planning_s
         result.plan = plan.graph
         result.physical_plan = plan
         result.region_id = self.region_id

@@ -102,6 +102,12 @@ pub struct RegionRan {
 }
 
 impl Executor {
+    pub fn backend(&self) -> Option<&str> {
+        self.planning
+            .as_ref()
+            .map(|(_, settings)| settings.backend.as_str())
+    }
+
     pub fn open(config: &EngineConfig) -> Result<Self> {
         let mut workers = Workers::bind(config.gpus)?;
         workers.spawn(&worker_command())?;

@@ -1,4 +1,4 @@
-"""Request scheduling for the vLLM backends.
+"""Schedule request batches across model backends.
 
 Filter sequences advance on individual request completions under a shared
 KV admission calculation. The fields of an extraction, and the maps of a
@@ -109,11 +109,12 @@ def filter_document_cap(
 class _FilterSequence:
     """Answers, survivors, and counters for one filter sequence."""
 
-    def __init__(self, body_ids, question_ids, read_answer):
+    def __init__(self, body_ids, question_ids, read_answer, negated):
+        self.negated = negated or [False] * len(question_ids)
         self.body_ids = body_ids
         self.question_ids = question_ids
         self.read_answer = read_answer
-        self.answers = {}
+        self.bits = {}
         self.survivors = []
         self.requests = 0
         self.prompt_tokens = 0
@@ -124,8 +125,8 @@ class _FilterSequence:
         self.requests += 1
         self.prompt_tokens += len(output.prompt_token_ids)
         self.cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
-        answer = self.read_answer(output)
-        self.answers[(document, stage + 1)] = answer
+        answer = bool(self.read_answer(output)) != self.negated[stage]
+        self.bits[(document, stage + 1)] = answer
         if answer and stage + 1 < len(self.question_ids):
             return True
         if answer:
@@ -136,7 +137,7 @@ class _FilterSequence:
         return {
             "wall": wall,
             "survivors": sorted(self.survivors),
-            "answers": self.answers,
+            "answers": self.bits,
             "requests": self.requests,
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,
@@ -162,6 +163,7 @@ def run_filter_sequence(
     *,
     tag="q",
     read_answer,
+    negated=(),
     block_size=1,
     max_num_seqs=None,
     body_texts=None,
@@ -178,7 +180,7 @@ def run_filter_sequence(
         body_ids, question_ids, budget_tokens,
         block_size=block_size, max_num_seqs=max_num_seqs,
     )
-    sequence = _FilterSequence(body_ids, question_ids, read_answer)
+    sequence = _FilterSequence(body_ids, question_ids, read_answer, negated)
     inflight = {}
 
     def submit(document, stage):
@@ -266,15 +268,7 @@ def run_extract_fields(
     tail_texts=None,
     render_prompt=None,
 ):
-    """Decode every field of each document, the first field before the rest.
-
-    A document's first field computes the body's KV. The other fields
-    enter the queue once that request has written a token, so they read
-    the body from the prefix cache instead of computing it again. The
-    engine exposes add_request and step, as vLLM's LLMEngine does.
-    sampling_params is one setting for every field or a list with one
-    per field; answer_tokens is what each field counts toward the
-    document cap.
+    """Decode every field of each document after the first field prefills the body.
 
     Returns:
         A dict with the outputs of each field in document order, the
@@ -347,6 +341,7 @@ async def run_filter_sequence_async(
     budget_tokens,
     *,
     read_answer,
+    negated=(),
     block_size=1,
     max_num_seqs=None,
 ):
@@ -355,7 +350,7 @@ async def run_filter_sequence_async(
         body_ids, question_ids, budget_tokens,
         block_size=block_size, max_num_seqs=max_num_seqs,
     )
-    sequence = _FilterSequence(body_ids, question_ids, read_answer)
+    sequence = _FilterSequence(body_ids, question_ids, read_answer, negated)
     documents = iter(range(len(body_ids)))
 
     async def worker():
@@ -387,18 +382,16 @@ def run_join_grouped(
     prefix_texts=None,
     suffix_texts=None,
 ):
-    """Submit the join's requests; answers come back in anchor-major order.
+    """Submit join requests and return answers in anchor-major order.
 
     Args:
         client: The engine client with generate().
         sampling_params: Sampling settings for every request.
         prefixes: Per-anchor prefix token lists.
         suffixes: Per-partner suffix token lists.
-        read_answer: Function that reads a Boolean answer from a response.
+        read_answer: Function reading a Boolean answer from a response.
         submission: "anchor-major" or "suffix-major" request order.
-        pairs: (anchor index, suffix index) list to evaluate, in
-            anchor-major order; every anchor against every suffix when
-            omitted.
+        pairs: Optional (anchor index, suffix index) list in anchor-major order.
         prefix_texts: Text form of each prefix when the engine tokenizes.
         suffix_texts: Text form of each suffix when the engine tokenizes.
     """
@@ -440,14 +433,13 @@ def run_join_grouped(
     submitted_at = [0] * len(pairs)
     for position, index in enumerate(order):
         submitted_at[index] = position
-    answers = [bits[position] for position in submitted_at]
     cached_per_request = [cached_by_output[position]
                           for position in submitted_at]
     prompt_tokens = sum(num_prompt_tokens(output) for output in outputs)
     cached_tokens = sum(cached_per_request)
     return {
         "wall": wall,
-        "answers": answers,
+        "answers": [bits[position] for position in submitted_at],
         "fresh_tokens": prompt_tokens - cached_tokens,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,

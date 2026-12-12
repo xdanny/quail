@@ -2,8 +2,9 @@
 
 import _quail_native
 
-from quail.backends import QuailBackend
+from quail.backends import QuailBackend, splash_backend
 from quail.backends.quail import quail_runtimes
+from quail.backends.request import request_runtimes
 from quail.baselines import register_baselines
 from quail.execution.runtimes import built_in_runtimes
 from quail.extensions import ExtensionRegistry, LogicalRule, PhysicalRule
@@ -51,11 +52,12 @@ def built_in_registry(logical_rules=LOGICAL_RULES,
     for device in DEVICES.values():
         registry.register_device(device)
     registry.register_backend(QuailBackend())
+    registry.register_backend(splash_backend())
     for name in logical_rules:
         registry.register_logical_rule(LogicalRule(name))
     for name in PHYSICAL_RULES if physical_rules is None else physical_rules:
         registry.register_physical_rule(PhysicalRule(name))
-    for runtimes in (built_in_runtimes(), quail_runtimes()):
+    for runtimes in (built_in_runtimes(), quail_runtimes(), request_runtimes()):
         for runtime_key, runtime in runtimes.items():
             registry.register_runtime(runtime, key=runtime_key)
     return register_baselines(registry)

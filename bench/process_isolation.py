@@ -9,11 +9,16 @@ import subprocess
 import time
 import traceback
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 
-def visible_gpu_uuids() -> tuple[str, ...]:
-    """Return the physical UUIDs visible to the current process."""
+def visible_gpu_uuids(device="h100-sxm") -> tuple[str, ...]:
+    """Return CUDA UUIDs or the local Apple device name."""
+    from quail.specs import DEVICES
+
+    if not DEVICES[device].cuda_name:
+        return (device,)
     output = subprocess.check_output(
         [
             "nvidia-smi",
@@ -32,7 +37,7 @@ def run_backend_group(
     scale_factor: float,
     query_ids: Sequence[str],
     run_dir: str,
-    ground_truth_collection: str,
+    ground_truth_collection: str | None,
     methods: Sequence[str],
     root: str | None = None,
     attention: str | None = None,
@@ -45,11 +50,11 @@ def run_backend_group(
     """Run backend methods in one process, sharing a model when possible.
 
     Args:
-        data_dir: Root directory containing scale-factor data directories.
+        data_dir: Directory containing the input Parquet files.
         model: Model name.
         scale_factor: Dataset scale factor.
         query_ids: Query IDs belonging to one benchmark family.
-        run_dir: Directory for this benchmark run.
+        run_dir: Directory for the benchmark run.
         ground_truth_collection: Reference label collection, or empty for default.
         methods: Backend method names in execution order.
         root: Optional local mirror of reference labels.
@@ -70,7 +75,7 @@ def run_backend_group(
     Raises:
         ValueError: No backend methods were supplied.
     """
-    from bench.quailb import data_directory, run_suite
+    from bench.quailb import run_suite
     from quail import EngineConfig
     from quail_b.queries import query_family_name
 
@@ -103,7 +108,7 @@ def run_backend_group(
                     gpu_timing=gpu_timing,
                     **({} if draws is None else {"canvas_draws": draws}),
                 ),
-                data_dir=data_directory(data_dir, scale_factor, query_ids),
+                data_dir=data_dir,
                 ground_truth_collection=ground_truth_collection or None,
                 root=root,
                 output_dir=run_dir / name / (suite_name or family),
@@ -117,7 +122,7 @@ def run_backend_group(
         "query_family": family,
         "query_ids": list(query_ids),
         "ground_truth_collection": next(iter(suites.values()))["collection_id"],
-        "gpu_uuids": list(visible_gpu_uuids()),
+        "gpu_uuids": list(visible_gpu_uuids(device)),
         "methods": list(suites),
         "suites": suites,
     }
@@ -127,18 +132,26 @@ def _child_main(connection, arguments: dict) -> None:
     """Run one backend group and send its result to the parent."""
     os.setsid()
     try:
-        connection.send(("ok", run_backend_group(**arguments)))
+        with ExitStack() as stack:
+            if "splash" in arguments["methods"]:
+                from quail.api.execute import _BACKEND_STATE
+
+                stack.callback(_BACKEND_STATE.close)
+            result = run_backend_group(**arguments)
+        connection.send(("ok", result))
     except BaseException:  # noqa: BLE001
         connection.send(("error", traceback.format_exc()))
     finally:
         connection.close()
 
 
-def _process_group_exists(process_group: int) -> bool:
+def _process_group_exists(process_group: int, *, exited: bool = False) -> bool:
     try:
         os.killpg(process_group, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return not exited
     return True
 
 
@@ -156,42 +169,66 @@ def _gpu_memory_used_mib() -> tuple[int, ...]:
     )
 
 
-def _stop_process_group(process) -> dict:
+def _stop_process_group(process, *, device="h100-sxm", model=None) -> dict:
     """Stop one backend process group and wait for GPU memory release."""
+    from quail.specs import DEVICES, MODELS
+
+    process.join(timeout=1.0)
     process_group = process.pid
     signal_name = "SIGTERM"
     try:
         os.killpg(process_group, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        if process.exitcode is None:
+            raise
     deadline = time.monotonic() + 5.0
-    while _process_group_exists(process_group) and time.monotonic() < deadline:
-        time.sleep(0.1)
-    if _process_group_exists(process_group):
+    while (
+        _process_group_exists(process_group, exited=process.exitcode is not None)
+        and time.monotonic() < deadline
+    ):
+        process.join(timeout=0.1)
+    if _process_group_exists(process_group, exited=process.exitcode is not None):
         signal_name = "SIGKILL"
-        os.killpg(process_group, signal.SIGKILL)
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if process.exitcode is None:
+                raise
         deadline = time.monotonic() + 10.0
         while (
-            _process_group_exists(process_group)
+            _process_group_exists(process_group, exited=process.exitcode is not None)
             and time.monotonic() < deadline
         ):
-            time.sleep(0.1)
+            process.join(timeout=0.1)
     process.join(timeout=1.0)
-    if _process_group_exists(process_group):
+    if _process_group_exists(process_group, exited=process.exitcode is not None):
         raise RuntimeError(
             f"backend process group {process_group} did not exit"
         )
 
     deadline = time.monotonic() + 30.0
-    memory_used = _gpu_memory_used_mib()
-    while any(value >= 1_024 for value in memory_used):
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "GPU memory remained allocated after backend process exit: "
-                f"{memory_used} MiB"
-            )
-        time.sleep(0.1)
+    memory_used = ()
+    if DEVICES[device].cuda_name:
         memory_used = _gpu_memory_used_mib()
+        while any(value >= 1_024 for value in memory_used):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "GPU memory remained allocated after backend process exit: "
+                    f"{memory_used} MiB"
+                )
+            time.sleep(0.1)
+            memory_used = _gpu_memory_used_mib()
+    elif model is not None:
+        from quail.backends.splash import busy_checkpoint
+
+        while reason := busy_checkpoint(MODELS[model]):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(reason)
+            time.sleep(0.1)
     return {
         "signal": signal_name,
         "exit_code": process.exitcode,
@@ -200,7 +237,7 @@ def _stop_process_group(process) -> dict:
 
 
 def run_backend_group_in_fresh_process(**arguments) -> dict:
-    """Run one backend group and destroy its CUDA context afterward."""
+    """Run one backend group and release its device afterward."""
     context = mp.get_context("spawn")
     parent_connection, child_connection = context.Pipe(duplex=False)
     process = context.Process(
@@ -218,7 +255,10 @@ def run_backend_group_in_fresh_process(**arguments) -> dict:
             receive_error = error
     finally:
         parent_connection.close()
-        cleanup = _stop_process_group(process)
+        cleanup = _stop_process_group(
+            process, device=arguments.get("device", "h100-sxm"),
+            model=arguments.get("model")
+        )
     if receive_error is not None:
         raise RuntimeError(
             f"backend process exited with code {process.exitcode}"

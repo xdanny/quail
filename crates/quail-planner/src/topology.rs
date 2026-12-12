@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::constants::PROBABILITIES_SUFFIX;
 use crate::physical::*;
 
 fn request_outputs(attributes: &RequestExecutionAttributes) -> Vec<OutputPort> {
@@ -45,16 +46,47 @@ fn request_outputs(attributes: &RequestExecutionAttributes) -> Vec<OutputPort> {
             None,
         ));
     }
-    for spec in &attributes.classifies {
+    for alias in attributes
+        .column_tests
+        .iter()
+        .map(|test| &test.alias)
+        .collect::<BTreeSet<_>>()
+    {
+        outputs.push(port(
+            format!("column_filter_answers:{alias}"),
+            ValueType::FilterAnswers,
+            answers(alias),
+            None,
+        ));
+    }
+    for spec in &attributes.scores {
         let mut schema = vec![spec.alias.clone()];
         schema.extend(spec.partner.iter().cloned());
         schema.push(spec.output.clone());
         outputs.push(port(
+            format!("score_answers:{}", spec.output),
+            ValueType::Rows,
+            schema,
+            Some("scores"),
+        ));
+    }
+    for spec in &attributes.classifies {
+        let mut schema = vec![spec.alias.clone()];
+        schema.extend(spec.partner.iter().cloned());
+        schema.push(spec.output.clone());
+        if spec.probabilities {
+            schema.push(format!("{}{PROBABILITIES_SUFFIX}", spec.output));
+        }
+        let mut answer = port(
             format!("label_answers:{}", spec.output),
             ValueType::LabelAnswers,
             schema,
             Some("classifies"),
-        ));
+        );
+        if let Some(found) = &mut answer.answer {
+            found.name = spec.output.clone();
+        }
+        outputs.push(answer);
     }
     for spec in attributes
         .classifies

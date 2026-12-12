@@ -141,6 +141,11 @@ fn request_fields(request: &crate::physical::RequestExecutionAttributes) -> Vec<
             )),
         ));
     }
+    for spec in &request.scores {
+        let mut aliases = vec![spec.alias.clone()];
+        aliases.extend(spec.partner.iter().cloned());
+        fields.push((format!("score {}", spec.output), text(Value::from(aliases))));
+    }
     for spec in &request.classifies {
         fields.push((
             format!("classify {}", spec.output),

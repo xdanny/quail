@@ -23,7 +23,6 @@ from quail.backends.quail.executor.readout import AsyncScores
 from quail.backends.quail.executor.stages import Stage
 from quail.backends.quail.reranker import (
     classify_outputs,
-    probability_column,
     score_rows,
     scored_batch,
 )
@@ -38,6 +37,7 @@ from quail.execution.finished import (
     keeps,
 )
 from quail.execution.ids import id_positions
+from quail.execution.labels import probability_column
 from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.execution.result import true_answer_rows
 from quail.execution.rows import rows_of

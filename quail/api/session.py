@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 from contextlib import closing
+from dataclasses import replace
 
 import _quail_native
 
 from quail.api.compile import SQLDialect
-from quail.api.config import EngineConfig, resolve_model
+from quail.api.config import EngineConfig, default_backend, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
@@ -17,8 +18,11 @@ from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
 from quail.physical.plan import Refusal, RefusalError
-from quail.specs.files import tokenizer_file_in
-from quail.specs.mlx import model_tokenizer_file
+from quail.specs.files import (
+    model_tokenizer_file,
+    resolve_model_path,
+    tokenizer_file_in,
+)
 
 
 class Session:
@@ -39,11 +43,15 @@ class Session:
         model = resolve_model(config.model, self.registry.models)
         if isinstance(model, Refusal):
             raise RefusalError(model)
-        self.config = config
         self.model = model
         self.device = self.registry.device(config.device)
+        if not config.backend or config._auto_backend:
+            chosen = default_backend(self.device)
+            if config.backend != chosen:
+                config = replace(config, backend=chosen)
+        self.config = config
         try:
-            backend = self.registry.backend(config.backend)
+            backend = self.registry.backend(self.config.backend)
         except ValueError as error:
             raise RefusalError(Refusal(
                 reasons=(str(error),),
@@ -210,7 +218,7 @@ class Session:
         """Return the path of the model's ``tokenizer.json``."""
         if self._tokenizer_directory:
             return tokenizer_file_in(self._tokenizer_directory)
-        return model_tokenizer_file(self.model, self.config.backend)
+        return model_tokenizer_file(self.model, resolve=resolve_model_path)
 
     @property
     def planner(self):

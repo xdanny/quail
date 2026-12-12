@@ -8,7 +8,7 @@ in a second child process and share one loaded model.
       --model qwen3-4b-fp8 --scale-factor 0.1 --device h100-sxm \
       2>&1 | tee "$run_log"
 
-The local entrypoint starts one remote function. Detached mode keeps that
+The local entrypoint starts one remote function. Detached mode keeps the
 function and every family call running if the local process disconnects.
 """
 
@@ -20,7 +20,12 @@ from pathlib import Path
 
 import modal
 
-from bench.results import combine_measurements, write_json
+from bench.results import (
+    merge_family_runs,
+    query_groups,
+    write_family_result,
+    write_json,
+)
 from quail.deploy.images import gpu_image
 from quail.progress import LOG_TAG_ENV
 from quail.specs import modal_gpu_type
@@ -56,37 +61,13 @@ def ensure_data(scale_factor: float, query_ids: list[str], collection_id: str,
     Returns:
         The resolved reference collection ID after committing data to the volume.
     """
-    import pyarrow.parquet as pq
-
-    import quail_b as benchmark
-    from bench.quailb import data_directory, labeled
-    from quail_b.data import CORPUS_COLUMNS
-    from quail_b.sec import build_sec_corpus
+    from bench.quailb import data_directory, prepare_data
 
     directory = data_directory(DATA_DIR, scale_factor, query_ids)
-    directory.mkdir(parents=True, exist_ok=True)
-    if not labeled(query_ids):
-        if not (directory / "manifest.json").exists():
-            build_sec_corpus(directory)
-    else:
-        names = {
-            relation.table for query_id in query_ids
-            for relation in benchmark.get_query(query_id).info.relations
-        }
-        for name in sorted(names):
-            path = directory / f"{name}.parquet"
-            # a table an earlier benchmark version wrote lacks its columns
-            if (path.exists() and set(CORPUS_COLUMNS[name])
-                    <= set(pq.read_schema(path).names)):
-                continue
-            pq.write_table(benchmark.load_table(name, scale_factor=scale_factor),
-                           path)
-    suite = benchmark.load_benchmark(
-        query_ids, scale_factor=scale_factor, data_dir=directory,
-        collection_id=collection_id or None, accuracy=labeled(query_ids),
-        root=label_root or None)
+    collection_id = prepare_data(
+        directory, scale_factor, query_ids, collection_id, label_root)
     results_vol.commit()
-    return None if suite.ground_truth is None else suite.ground_truth.collection_id
+    return collection_id
 
 
 def _methods(csv: str) -> list[str]:
@@ -100,11 +81,12 @@ def _run_family(process_groups, result_name, model, scale_factor, query_ids_csv,
                 canvas_draws=None, device="h100-sxm", gpus=1) -> str:
     """Run one query family's methods, one child process per group.
 
-    Every group runs on this container's GPUs, in a fresh process.
+    Each group runs in a fresh process on the container’s GPUs.
     The family's result, without the per-method suites, is saved
     under `families/` in the run directory.
     """
     from bench.process_isolation import run_backend_group_in_fresh_process
+    from bench.quailb import data_directory
     from quail_b.queries import query_family_name
 
     query_ids = tuple(
@@ -117,7 +99,7 @@ def _run_family(process_groups, result_name, model, scale_factor, query_ids_csv,
     suites = {}
     for methods in process_groups:
         process_result = run_backend_group_in_fresh_process(
-            data_dir=DATA_DIR,
+            data_dir=str(data_directory(DATA_DIR, scale_factor, query_ids)),
             model=model,
             scale_factor=scale_factor,
             query_ids=query_ids,
@@ -142,23 +124,16 @@ def _run_family(process_groups, result_name, model, scale_factor, query_ids_csv,
         raise RuntimeError(
             f"backend child processes did not see {gpus} physical "
             f"GPU(s): {sorted(gpu_uuids)}")
-    result = {
-        "query_family": family,
-        "query_ids": list(query_ids),
-        "ground_truth_collection": next(iter(suites.values()))["collection_id"],
-        "gpu": modal_gpu_type(device, gpus),
-        "gpu_uuids": sorted(gpu_uuids),
-        "process_groups": [list(methods) for methods in process_groups],
-        "process_cleanup": [
-            {"methods": process_result["methods"],
-             **process_result["process_cleanup"]}
-            for process_result in process_results
-        ],
-        "result_path": f"families/{family}{result_name}.json",
-        "suites": suites,
-    }
-    write_json(Path(run_dir) / result["result_path"],
-               {key: value for key, value in result.items() if key != "suites"})
+    result = write_family_result(
+        run_dir,
+        family=family,
+        query_ids=query_ids,
+        gpu=modal_gpu_type(device, gpus),
+        process_groups=process_groups,
+        process_results=process_results,
+        suites=suites,
+        result_name=result_name,
+    )
     return json.dumps(result)
 
 
@@ -194,7 +169,7 @@ def run_query_family(
         model: Model name.
         scale_factor: Dataset scale factor.
         query_ids_csv: Comma-separated query IDs in one family.
-        run_dir: Directory for this benchmark run.
+        run_dir: Directory for the benchmark run.
         ground_truth_collection: Reference label collection ID.
         include_baselines: Whether to run the methods listed in baselines.
         include_quail: Whether to run the Quail backend.
@@ -236,62 +211,6 @@ def run_query_family(
     finally:
         results_vol.commit()
         kernel_cache.commit()
-
-
-def _merge_suites(parts, directories, query_ids, run_id, started, elapsed,
-                  function_call_ids, methods):
-    base = parts[0]
-    fields = ("scale_factor", "corpus_id", "collection_id", "metadata",
-              "gpu_count", "gpu_hourly_rate_usd")
-    by_query = {}
-    skipped = {}
-    for part, directory in zip(parts, directories, strict=True):
-        if part["run_id"] != run_id:
-            raise ValueError("query families disagree on run_id")
-        for field in fields:
-            if part[field] != base[field]:
-                raise ValueError(f"query families disagree on {field}")
-        for item in part["queries"]:
-            if item["id"] in by_query:
-                raise ValueError(f"duplicate query {item['id']}")
-            by_query[item["id"]] = dict(
-                item, directory=f"{directory}/{item['id']}")
-        skipped.update(part.get("skipped_queries", {}))
-    if set(by_query) | set(skipped) != set(query_ids):
-        raise ValueError("completed queries do not match the requested queries")
-    merged = dict(base)
-    merged.pop("query_family")
-    merged.update(
-        queries=[by_query[query_id] for query_id in query_ids
-                 if query_id in by_query],
-        skipped_queries=skipped,
-        started_at=started.isoformat(),
-        finished_at=datetime.now(timezone.utc).isoformat(),
-        parallel={
-            "wall_s": round(elapsed, 1),
-            "containers": len(parts),
-            "methods_per_container": list(methods),
-            "function_call_ids": function_call_ids,
-        })
-    return merged
-
-
-def _query_groups(query_ids) -> list[tuple[str, tuple[str, ...], str]]:
-    """Split BIO queries across containers and keep other families together."""
-    from quail_b.queries import query_family_name, split_query_families
-
-    groups = []
-    for family_ids in split_query_families(query_ids):
-        family_ids = tuple(family_ids)
-        family = query_family_name(family_ids)
-        if family == "biodex":
-            groups.extend(
-                (f"{family}-{query_id.lower()}", (query_id,), f"-{query_id.lower()}")
-                for query_id in family_ids
-            )
-        else:
-            groups.append((family, family_ids, ""))
-    return groups
 
 
 @app.function(image=image, timeout=43200, memory=4096, volumes=VOLUMES)
@@ -352,7 +271,7 @@ def run_all(
 
         family_calls = []
         call_ids = manifest["function_call_ids"]
-        for group, family_ids, result_name in _query_groups(query_ids):
+        for group, family_ids, result_name in query_groups(query_ids):
             if include_quail or include_baselines or include_dumb_vllm:
                 family_call = run_query_family.with_options(
                     gpu=modal_gpu_type(device, gpus),
@@ -410,27 +329,8 @@ def _finish_run(directory, manifest, family_calls, query_ids, started):
         print(f"{family} Quail and vLLM finished", flush=True)
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()
 
-    # the family results name the methods they ran
-    methods = list(family_parts[0]["suites"]) if family_parts else []
-    reports = {}
-    paths = {}
-    for method in methods:
-        parts = family_parts
-        reports[method] = _merge_suites(
-            [part["suites"][method] for part in parts],
-            # a family split into groups saves each group in its own folder
-            [Path(part["result_path"]).stem for part in parts],
-            query_ids, directory.name, started, elapsed, call_ids,
-            tuple(item for group in parts[0]["process_groups"]
-                  for item in group))
-        paths[method] = f"{method}/run.json"
-
-    from quail_b import report as write_report
-
-    for method, report in reports.items():
-        write_json(directory / paths[method], report)
-        write_report(directory / method, rescore=False)
-    combine_measurements(directory, list(reports))
+    reports, paths = merge_family_runs(
+        directory, family_parts, query_ids, started, elapsed, call_ids)
     manifest.update(
         status="complete",
         parallel_wall_s=round(elapsed, 1),

@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import json
 import os
+import threading
 import time
 
 import pyarrow as pa
@@ -25,25 +26,31 @@ class _BackendState:
     """
 
     def __init__(self):
+        self.lock = threading.RLock()
         self.engine_key = None
         self.state = {}
         self.release = None
 
-    def bind(self, envelope, backend) -> dict:
+    def bind(self, envelope, backend, registry=None) -> dict:
         """Return the runtime state for the plan, releasing another engine."""
-        engine_key = (getattr(backend, "engine_name", backend.name),
-                      envelope["model"], envelope["device"], envelope["gpus"])
-        if engine_key != self.engine_key:
-            self.close()
-            self.engine_key = engine_key
-            self.release = getattr(backend, "release_request", None)
-        return self.state
+        with self.lock:
+            if hasattr(backend, "runtime_key") and registry is not None:
+                engine_key = backend.runtime_key(envelope, registry)
+            else:
+                engine_key = (getattr(backend, "engine_name", backend.name),
+                              envelope["model"], envelope["device"], envelope["gpus"])
+            if engine_key != self.engine_key:
+                self.close()
+                self.engine_key = engine_key
+                self.release = getattr(backend, "release_request", None)
+            return self.state
 
     def close(self) -> None:
-        if self.release is not None:
-            self.release(self.state)
-        self.state.clear()
-        self.engine_key = self.release = None
+        with self.lock:
+            if self.release is not None:
+                self.release(self.state)
+            self.state.clear()
+            self.engine_key = self.release = None
 
 
 _BACKEND_STATE = _BackendState()
@@ -92,7 +99,7 @@ def _execute_physical(request, registry):
         graph=graph,
         registry=registry,
         gpus=request.gpus,
-        runtime_state=_BACKEND_STATE.bind(request.plan, backend),
+        runtime_state=_BACKEND_STATE.bind(request.plan, backend, registry),
     ))
     if not isinstance(response, PhysicalResponse):
         raise TypeError("a model backend must return PhysicalResponse")
@@ -338,7 +345,7 @@ def _query_result(query, context, table, whole, started, results, region_tables,
         return result
     (region,) = results
     region.report["datafusion_s"] = round(
-        time.perf_counter() - started - region_s[0], 4)
+        max(0.0, time.perf_counter() - started - region_s[0] - region.planning_s), 4)
     result = QueryResult.from_table(region_tables[0] if whole else table,
                                     report=region.report)
     result.plan = region.plan
@@ -373,38 +380,42 @@ def _execute_region(query, physical_executor, on_backend_ready,
     has_compute = any(node.backend is not None or
                       node.location is ExecutionLocation.GPU_EXECUTOR
                       for node in plan.nodes)
-    if has_compute and physical_executor is None:
-        backend = query.session.registry.backend(plan.backend)
-        problem = gpu_problem() if getattr(backend, "requires_cuda", True) else None
-        if problem is not None:
-            raise RuntimeError(
-                f"cannot run the model in this process: {problem}. "
-                "Run your Session in a process with a CUDA GPU "
-                "and the backend installed."
-            )
-        _prepare_backend(plan, query.session.registry)
-    if has_compute and on_backend_ready is not None:
-        on_backend_ready()
-    physical_prepare_started = time.perf_counter()
-    request = query._prepare_physical() if has_compute else None
-    physical_prepare_s = time.perf_counter() - physical_prepare_started
-    if on_execution_ready is not None:
-        on_execution_ready()
-    started = time.perf_counter()
-    finished = query.finished_rows(on_rows)
-    if has_compute:
-        tables = {scan["alias"]: scan["provider"] for scan in query.facts()["scans"]}
-        first = {}
-        if hint is not None:
-            first = first_rows(request.column_tables(),
-                               plan.settings.get("deduplicate", {}))
-        with reporting(None if on_rows is None else finished, hint, tables,
-                       first):
-            response = (physical_executor(request) if physical_executor is not None
-                        else _execute_physical(request, query.session.registry))
-    else:
-        response = PhysicalResponse(
-            {}, {"wall_s": 0.0, "fresh_tokens": 0, "cached_tokens": 0})
+    with contextlib.ExitStack() as engine_scope:
+        if has_compute and physical_executor is None:
+            engine_scope.enter_context(_BACKEND_STATE.lock)
+            backend = query.session.registry.backend(plan.backend)
+            problem = gpu_problem() if getattr(backend, "requires_cuda", True) else None
+            if problem is not None:
+                raise RuntimeError(
+                    f"cannot run the model in this process: {problem}. "
+                    "Run your Session in a process with a CUDA GPU "
+                    "and the backend installed."
+                )
+            _prepare_backend(plan, query.session.registry)
+        if has_compute and on_backend_ready is not None:
+            on_backend_ready()
+        physical_prepare_started = time.perf_counter()
+        request = query._prepare_physical() if has_compute else None
+        physical_prepare_s = time.perf_counter() - physical_prepare_started
+        if on_execution_ready is not None:
+            on_execution_ready()
+        started = time.perf_counter()
+        finished = query.finished_rows(on_rows)
+        if has_compute:
+            tables = {
+                scan["alias"]: scan["provider"] for scan in query.facts()["scans"]
+            }
+            first = {}
+            if hint is not None:
+                first = first_rows(request.column_tables(),
+                                   plan.settings.get("deduplicate", {}))
+            with reporting(None if on_rows is None else finished, hint, tables,
+                           first):
+                response = (physical_executor(request) if physical_executor is not None
+                            else _execute_physical(request, query.session.registry))
+        else:
+            response = PhysicalResponse(
+                {}, {"wall_s": 0.0, "fresh_tokens": 0, "cached_tokens": 0})
     if not isinstance(response, PhysicalResponse):
         raise TypeError("a physical executor must return PhysicalResponse")
     coordinator_wall_s = time.perf_counter() - started
@@ -436,5 +447,5 @@ def _prepare_backend(plan, registry) -> None:
         graph=plan.graph,
         registry=registry,
         gpus=plan.gpus,
-        runtime_state=_BACKEND_STATE.bind(envelope, backend),
+        runtime_state=_BACKEND_STATE.bind(envelope, backend, registry),
     ))

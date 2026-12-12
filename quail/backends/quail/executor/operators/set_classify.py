@@ -18,11 +18,11 @@ from quail.backends.quail.executor.readout import AsyncPassReadout
 from quail.backends.quail.executor.set_passes import own_stage, run_passes
 from quail.backends.quail.reranker import (
     classify_outputs,
-    probability_column,
     score_rows,
     scored_batch,
 )
 from quail.common.expressions import PROBABILITIES_SUFFIX
+from quail.execution.labels import probability_column
 from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.progress import answer_sink
 

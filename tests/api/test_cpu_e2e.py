@@ -1,21 +1,24 @@
 """End-to-end CPU SQL queries across model families, memory pressure, and metrics."""
 
 import json
+from contextlib import ExitStack
 
 import pyarrow as pa
 import pytest
 from helpers.images import jpeg, png
 from helpers.oracle import Oracle, finish
 from helpers.sessions import TOKENIZER
+from helpers.splash_oracle import install_oracle
 
 import quail
 from quail.api.config import EngineConfig
+from quail.api.execute import _BACKEND_STATE
 from quail.catalog import DocumentProvider
 
 
-def _session(model: str, tables: dict[str, pa.Table]):
+def _session(model: str, tables: dict[str, pa.Table], device: str = "h100-sxm"):
     session = quail.Session(
-        EngineConfig(model=model, device="h100-sxm"), tokenizer=TOKENIZER)
+        EngineConfig(model=model, device=device), tokenizer=TOKENIZER)
     for name, table in tables.items():
         session.register(name, DocumentProvider.from_table(table, id_col="id"))
     return session
@@ -98,9 +101,32 @@ def test_a_join_a_map_and_an_extraction_fit_a_small_arena_and_report_gpu_time(
     assert records
 
 
-def test_hybrid_gdn_shared_prefix_and_state_slot_pressure():
+@pytest.mark.parametrize(
+    ("model", "device"),
+    [
+        ("qwen3.5-4b-bf16", "h100-sxm"),
+        ("qwen4-35b-oq6e-mtp", "apple-m5-pro-64gb"),
+    ],
+)
+def test_hybrid_gdn_shared_prefix_and_state_slot_pressure(
+        tmp_path, monkeypatch, model, device):
     tables = _shared_corpus(6)
-    with _session("qwen3.5-4b-bf16", tables) as session:
+    oracle = Oracle(
+        filters={"c": {"valid": [True, False, True, True, False, True]}},
+        joins={("c", "k"): lambda c, k: k == (c % 3)},
+        labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
+        maps=lambda spec, doc: f"march {doc}",
+        answers=lambda spec, doc: f"March {doc + 1}, 2027",
+        arena_pages=96,
+        state_slots=12,
+        chunk_tokens=256,
+        check_kv=True,
+    )
+    with ExitStack() as stack:
+        if device != "h100-sxm":
+            install_oracle(tmp_path, monkeypatch, tables=tables, oracle=oracle)
+            stack.callback(_BACKEND_STATE.close)
+        session = stack.enter_context(_session(model, tables, device=device))
         query = session.sql("""
             SELECT c.id, k.id AS clause_id,
                    AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
@@ -113,18 +139,8 @@ def test_hybrid_gdn_shared_prefix_and_state_slot_pressure():
             WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
             ORDER BY c.id, k.id
         """)
-        oracle = Oracle(
-            filters={"c": {"valid": [True, False, True, True, False, True]}},
-            joins={("c", "k"): lambda c, k: k == (c % 3)},
-            labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
-            maps=lambda spec, doc: f"march {doc}",
-            answers=lambda spec, doc: f"March {doc + 1}, 2027",
-            arena_pages=96,
-            state_slots=12,
-            chunk_tokens=256,
-            check_kv=True,
-        )
-        rows = finish(query, oracle).collect().to_pylist()
+        result = query.run() if device != "h100-sxm" else finish(query, oracle)
+        rows = result.collect().to_pylist()
     expected = [
         {
             "c.id": f"c{c}",

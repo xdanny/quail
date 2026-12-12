@@ -131,6 +131,10 @@ impl Session {
         Self::with_executor(Arc::new(Executor::open(config)?))
     }
 
+    pub fn backend(&self) -> Option<&str> {
+        self.runner.backend()
+    }
+
     pub fn with_executor(executor: Arc<Executor>) -> Result<Self> {
         let context = quail_datafusion::session_context_with_rules(
             Arc::clone(&executor) as Arc<dyn RegionRunner>,

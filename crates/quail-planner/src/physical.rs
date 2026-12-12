@@ -516,6 +516,7 @@ tagged_struct! {
         written_positions: Vec<i64>,
         question_token_ids: Vec<TokenIds>,
         question_texts: Vec<String>,
+        negated: Vec<bool> = default,
     }
 }
 
@@ -531,6 +532,31 @@ tagged_struct! {
         join_layout_token_ids: Vec<TokenIds>,
         join_written_position: Option<i64>,
         option_offsets: Vec<i64>,
+        above_joins: bool = default,
+        probabilities: bool = default,
+    }
+}
+
+tagged_struct! {
+    RequestScoreSpec(RequestScoreSpecFields, RequestScoreSpecTagged) = "quail.baselines.nodes.RequestScoreSpec" {
+        alias: String,
+        output: String,
+        preamble_token_ids: TokenIds,
+        tail_token_ids: TokenIds,
+        partner: Option<String>,
+        middle_token_ids: TokenIds,
+        join_written_position: Option<i64>,
+        above_joins: bool,
+        condition: Option<ValueExpression>,
+    }
+}
+
+tagged_struct! {
+    RequestColumnTestSpec(RequestColumnTestSpecFields, RequestColumnTestSpecTagged) = "quail.baselines.nodes.RequestColumnTestSpec" {
+        alias: String,
+        position: i64,
+        condition: ValueExpression,
+        before_joins: bool,
     }
 }
 
@@ -871,6 +897,10 @@ physical_nodes! {
         classifies: Vec<RequestClassifySpec>,
         extracts: Vec<RequestExtractSpec>,
         maps: Vec<RequestMapSpec>,
+        #[serde(default)]
+        scores: Vec<RequestScoreSpec>,
+        #[serde(default)]
+        column_tests: Vec<RequestColumnTestSpec>,
     }
 }
 

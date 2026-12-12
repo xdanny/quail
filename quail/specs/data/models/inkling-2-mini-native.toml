@@ -1,6 +1,6 @@
 name = "inkling-2-mini-native"
-mlx_draft = "inkling-2-mini-dflash2"
-mlx_kv_formats = ["int8", "bf16"]
+splash_draft = "inkling-2-mini-dflash2"
+splash_kv_formats = ["int8", "bf16"]
 hf_name = "~/.quail/models/inkling-2-mini-native"
 revision = ""
 arch = "inkling2_loop"

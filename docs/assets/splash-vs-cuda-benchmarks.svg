@@ -1,0 +1,270 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 790" width="980" height="790" role="img" aria-label="Quail Apple Silicon Splash versus RTX 5090 CUDA benchmarks">
+<style>
+  :root {
+    --bg: #ffffff;
+    --panel: #f8fafc;
+    --border: #e2e8f0;
+    --grid: #e2e8f0;
+    --ink: #0f172a;
+    --muted: #475569;
+    --qwen-mac: #0284c7;
+    --qwen-cuda: #ea580c;
+    --ink-mac: #64748b;
+    --win-mac: #0369a1;
+    --win-cuda: #c2410c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --grid: #21262d;
+      --ink: #e6edf3;
+      --muted: #8b949e;
+      --qwen-mac: #38bdf8;
+      --qwen-cuda: #fb923c;
+      --ink-mac: #94a3b8;
+      --win-mac: #7dd3fc;
+      --win-cuda: #fdba74;
+    }
+  }
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); }
+  .title { font-size: 14px; font-weight: 700; }
+  .legend { font-size: 11.5px; font-weight: 600; }
+  .row-lbl { font-size: 11.5px; font-weight: 600; }
+  .val { font-size: 10.5px; font-variant-numeric: tabular-nums; fill: var(--muted); }
+  .diff-mac { font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; fill: var(--win-mac); }
+  .diff-cuda { font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; fill: var(--win-cuda); }
+  .axis { font-size: 10.5px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+  .unit { font-size: 11px; font-weight: 600; fill: var(--muted); }
+</style>
+<rect x="0" y="0" width="980" height="790" rx="10" fill="var(--bg)" stroke="var(--border)"/>
+<rect x="20" y="16" width="12" height="12" rx="2.5" fill="var(--qwen-mac)"/>
+<text x="38" y="26" class="legend">Mac M5 Pro 64 GB · Splash qwen4-35b-oq6e-mtp (nvfp4 KV)</text>
+<rect x="412" y="16" width="12" height="12" rx="2.5" fill="var(--qwen-cuda)"/>
+<text x="430" y="26" class="legend">RTX 5090 32 GB · Strata CUDA Qwen4-35B-Q6_K_XL (int8 KV)</text>
+<rect x="814" y="16" width="12" height="12" rx="2.5" fill="var(--ink-mac)"/>
+<text x="832" y="26" class="legend">Splash inkling-2-mini</text>
+<rect x="20" y="44" width="460" height="386" rx="8" fill="var(--panel)" stroke="var(--border)"/>
+<text x="34" y="66" class="title">Query latency by workload (lower is faster)</text>
+<line x1="153.8" y1="78" x2="153.8" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="153.8" y="404" text-anchor="middle" class="axis">1</text>
+<line x1="219.4" y1="78" x2="219.4" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="219.4" y="404" text-anchor="middle" class="axis">10</text>
+<line x1="285.0" y1="78" x2="285.0" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="285.0" y="404" text-anchor="middle" class="axis">100</text>
+<line x1="350.6" y1="78" x2="350.6" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="350.6" y="404" text-anchor="middle" class="axis">1,000</text>
+<text x="249.0" y="421" text-anchor="middle" class="unit">seconds</text>
+<text x="126" y="103" text-anchor="end" class="row-lbl">Tickets-24 IF</text>
+<rect x="134" y="86" width="14.5" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="95" width="92.1" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="104" width="46.3" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="98" class="diff-mac">Mac 15.2x</text>
+<text x="372" y="110" class="val">0.8 vs 12.7 s</text>
+<text x="126" y="141" text-anchor="end" class="row-lbl">Tickets-24 MAP</text>
+<rect x="134" y="124" width="34.4" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="133" width="94.6" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="142" width="71.6" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="136" class="diff-mac">Mac 8.3x</text>
+<text x="372" y="148" class="val">1.7 vs 13.8 s</text>
+<text x="126" y="179" text-anchor="end" class="row-lbl">SALES-5 SCORE</text>
+<rect x="134" y="162" width="154.5" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="171" width="172.9" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="180" width="162.2" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="174" class="diff-mac">Mac 1.9x</text>
+<text x="372" y="186" class="val">113.0 vs 215.7 s</text>
+<text x="126" y="217" text-anchor="end" class="row-lbl">SALES-7 MAP</text>
+<rect x="134" y="200" width="160.1" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="209" width="176.0" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="218" width="171.6" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="212" class="diff-mac">Mac 1.7x</text>
+<text x="372" y="224" class="val">137.6 vs 240.3 s</text>
+<text x="126" y="255" text-anchor="end" class="row-lbl">CUAD-1 EXTRACT</text>
+<rect x="134" y="238" width="160.2" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="247" width="152.5" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="256" width="177.5" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="250" class="diff-cuda">5090 1.3x</text>
+<text x="372" y="262" class="val">138.2 vs 105.4 s</text>
+<text x="126" y="293" text-anchor="end" class="row-lbl">CUAD-11 CLASS</text>
+<rect x="134" y="276" width="158.7" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="285" width="149.7" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="294" width="172.7" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="288" class="diff-cuda">5090 1.4x</text>
+<text x="372" y="300" class="val">131.0 vs 95.6 s</text>
+<text x="126" y="331" text-anchor="end" class="row-lbl">CUAD-15 PIPE</text>
+<rect x="134" y="314" width="159.9" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="323" width="159.1" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="332" width="189.2" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="326" class="val">1.0x tie</text>
+<text x="372" y="338" class="val">136.5 vs 132.9 s</text>
+<text x="126" y="369" text-anchor="end" class="row-lbl">CUAD-14 JOIN</text>
+<rect x="134" y="352" width="161.6" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="134" y="361" width="219.1" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="134" y="370" width="218.7" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="372" y="364" class="diff-mac">Mac 7.5x</text>
+<text x="372" y="376" class="val">145.3 vs 1090.6 s</text>
+<rect x="500" y="44" width="460" height="386" rx="8" fill="var(--panel)" stroke="var(--border)"/>
+<text x="514" y="66" class="title">Effective throughput (higher is faster)</text>
+<line x1="614.0" y1="78" x2="614.0" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="614.0" y="404" text-anchor="middle" class="axis">100</text>
+<line x1="698.5" y1="78" x2="698.5" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="698.5" y="404" text-anchor="middle" class="axis">1k</text>
+<line x1="783.1" y1="78" x2="783.1" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="783.1" y="404" text-anchor="middle" class="axis">10k</text>
+<line x1="823.4" y1="78" x2="823.4" y2="390" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="823.4" y="404" text-anchor="middle" class="axis">30k</text>
+<text x="724.0" y="421" text-anchor="middle" class="unit">input tokens / s</text>
+<text x="606" y="103" text-anchor="end" class="row-lbl">Tickets-24 IF</text>
+<rect x="614" y="86" width="120.2" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="95" width="19.8" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="104" width="64.6" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="98" class="diff-mac">2.6k vs 172</text>
+<text x="842" y="110" class="val">15.38x Qwen4</text>
+<text x="606" y="141" text-anchor="end" class="row-lbl">Tickets-24 MAP</text>
+<rect x="614" y="124" width="90.3" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="133" width="12.7" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="142" width="24.1" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="136" class="diff-mac">1.2k vs 141</text>
+<text x="842" y="148" class="val">8.28x Qwen4</text>
+<text x="606" y="179" text-anchor="end" class="row-lbl">SALES-5 SCORE</text>
+<rect x="614" y="162" width="119.3" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="171" width="95.5" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="180" width="106.1" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="174" class="diff-mac">2.6k vs 1.3k</text>
+<text x="842" y="186" class="val">1.91x Qwen4</text>
+<text x="606" y="217" text-anchor="end" class="row-lbl">SALES-7 MAP</text>
+<rect x="614" y="200" width="111.0" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="209" width="90.6" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="218" width="92.7" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="212" class="diff-mac">2.1k vs 1.2k</text>
+<text x="842" y="224" class="val">1.75x Qwen4</text>
+<text x="606" y="255" text-anchor="end" class="row-lbl">CUAD-1 EXTRACT</text>
+<rect x="614" y="238" width="117.7" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="247" width="127.6" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="256" width="98.0" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="250" class="diff-cuda">2.5k vs 3.2k</text>
+<text x="842" y="262" class="val">0.76x Qwen4</text>
+<text x="606" y="293" text-anchor="end" class="row-lbl">CUAD-11 CLASS</text>
+<rect x="614" y="276" width="119.7" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="285" width="131.3" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="294" width="104.2" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="288" class="diff-cuda">2.6k vs 3.6k</text>
+<text x="842" y="300" class="val">0.73x Qwen4</text>
+<text x="606" y="331" text-anchor="end" class="row-lbl">CUAD-15 PIPE</text>
+<rect x="614" y="314" width="128.9" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="323" width="129.9" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="332" width="102.8" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="326" class="val">3.3k vs 3.4k</text>
+<text x="842" y="338" class="val">0.98x Qwen4</text>
+<text x="606" y="369" text-anchor="end" class="row-lbl">CUAD-14 JOIN</text>
+<rect x="614" y="352" width="208.1" height="7.5" rx="2" fill="var(--qwen-mac)"/>
+<rect x="614" y="361" width="137.6" height="7.5" rx="2" fill="var(--qwen-cuda)"/>
+<rect x="614" y="370" width="110.0" height="7.5" rx="2" fill="var(--ink-mac)"/>
+<text x="842" y="364" class="diff-mac">28.9k vs 4.2k</text>
+<text x="842" y="376" class="val">6.82x Qwen4</text>
+<rect x="20" y="444" width="530" height="330" rx="8" fill="var(--panel)" stroke="var(--border)"/>
+<text x="34" y="466" class="title">Correctness vs QUAIL-B qwen3-32b-fp8 reference</text>
+<line x1="192.0" y1="478" x2="192.0" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="192.0" y="748" text-anchor="middle" class="axis">0</text>
+<line x1="252.5" y1="478" x2="252.5" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="252.5" y="748" text-anchor="middle" class="axis">25</text>
+<line x1="313.0" y1="478" x2="313.0" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="313.0" y="748" text-anchor="middle" class="axis">50</text>
+<line x1="373.5" y1="478" x2="373.5" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="373.5" y="748" text-anchor="middle" class="axis">75</text>
+<line x1="434.0" y1="478" x2="434.0" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="434.0" y="748" text-anchor="middle" class="axis">100</text>
+<text x="313.0" y="765" text-anchor="middle" class="unit">percent</text>
+<text x="184" y="498" text-anchor="end" class="row-lbl">Tickets-24 filter match</text>
+<rect x="192" y="484.0" width="242.0" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="491.2" width="242.0" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="498.4" width="242.0" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="495" class="val">100.0% vs 100.0%</text>
+<text x="442" y="506" class="axis">(0.0 pp)</text>
+<text x="184" y="529" text-anchor="end" class="row-lbl">SALES-5 top-5 commits</text>
+<rect x="192" y="515.0" width="242.0" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="522.2" width="242.0" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="529.4" width="242.0" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="526" class="val">100.0% vs 100.0%</text>
+<text x="442" y="537" class="axis">(0.0 pp)</text>
+<text x="184" y="560" text-anchor="end" class="row-lbl">CUAD-11 label accuracy</text>
+<rect x="192" y="546.0" width="225.8" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="553.2" width="231.4" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="560.4" width="225.8" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="557" class="val">93.3% vs 95.6%</text>
+<text x="442" y="568" class="axis">(-2.3 pp)</text>
+<text x="184" y="591" text-anchor="end" class="row-lbl">CUAD-14 answer accuracy</text>
+<rect x="192" y="577.0" width="185.1" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="584.2" width="197.0" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="591.4" width="198.2" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="588" class="val">76.5% vs 81.4%</text>
+<text x="442" y="599" class="axis">(-4.9 pp)</text>
+<text x="184" y="622" text-anchor="end" class="row-lbl">CUAD-14 output F1</text>
+<rect x="192" y="608.0" width="149.6" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="615.2" width="149.6" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="622.4" width="105.8" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="619" class="val">61.8% vs 61.8%</text>
+<text x="442" y="630" class="axis">(0.0 pp)</text>
+<text x="184" y="653" text-anchor="end" class="row-lbl">CUAD-15 filter accuracy</text>
+<rect x="192" y="639.0" width="188.3" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="646.2" width="193.6" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="653.4" width="155.8" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="650" class="val">77.8% vs 80.0%</text>
+<text x="442" y="661" class="axis">(-2.2 pp)</text>
+<text x="184" y="684" text-anchor="end" class="row-lbl">CUAD-1 span token F1</text>
+<rect x="192" y="670.0" width="105.8" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="677.2" width="107.2" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="684.4" width="85.4" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="681" class="val">43.7% vs 44.3%</text>
+<text x="442" y="692" class="axis">(-0.6 pp)</text>
+<text x="184" y="715" text-anchor="end" class="row-lbl">CUAD-15 span token F1</text>
+<rect x="192" y="701.0" width="64.6" height="6" rx="1.5" fill="var(--qwen-mac)"/>
+<rect x="192" y="708.2" width="54.2" height="6" rx="1.5" fill="var(--qwen-cuda)"/>
+<rect x="192" y="715.4" width="83.5" height="6" rx="1.5" fill="var(--ink-mac)"/>
+<text x="442" y="712" class="val">26.7% vs 22.4%</text>
+<text x="442" y="723" class="axis">(+4.3 pp)</text>
+<rect x="566" y="444" width="394" height="330" rx="8" fill="var(--panel)" stroke="var(--border)"/>
+<text x="580" y="466" class="title">Mac Splash KV regret (lower is better)</text>
+<line x1="642.0" y1="478" x2="642.0" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="642.0" y="748" text-anchor="middle" class="axis">0</text>
+<line x1="694.5" y1="478" x2="694.5" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="694.5" y="748" text-anchor="middle" class="axis">25</text>
+<line x1="747.0" y1="478" x2="747.0" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="747.0" y="748" text-anchor="middle" class="axis">50</text>
+<line x1="799.5" y1="478" x2="799.5" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="799.5" y="748" text-anchor="middle" class="axis">75</text>
+<line x1="852.0" y1="478" x2="852.0" y2="734" stroke="var(--grid)" stroke-dasharray="3,3"/>
+<text x="852.0" y="748" text-anchor="middle" class="axis">100</text>
+<text x="747.0" y="765" text-anchor="middle" class="unit">percent</text>
+<text x="634" y="503" text-anchor="end" class="row-lbl">CUAD-11</text>
+<rect x="642" y="488" width="2.5" height="9" rx="2" fill="var(--qwen-mac)"/>
+<rect x="642" y="499" width="2.5" height="9" rx="2" fill="var(--ink-mac)"/>
+<text x="860" y="497" class="diff-mac">0.33% Qwen4</text>
+<text x="860" y="509" class="val">0.38% Inkling</text>
+<text x="634" y="544" text-anchor="end" class="row-lbl">CUAD-1</text>
+<rect x="642" y="529" width="2.5" height="9" rx="2" fill="var(--qwen-mac)"/>
+<rect x="642" y="540" width="2.5" height="9" rx="2" fill="var(--ink-mac)"/>
+<text x="860" y="538" class="diff-mac">0.38% Qwen4</text>
+<text x="860" y="550" class="val">1.11% Inkling</text>
+<text x="634" y="585" text-anchor="end" class="row-lbl">CUAD-15</text>
+<rect x="642" y="570" width="2.5" height="9" rx="2" fill="var(--qwen-mac)"/>
+<rect x="642" y="581" width="88.5" height="9" rx="2" fill="var(--ink-mac)"/>
+<text x="860" y="579" class="diff-mac">0.44% Qwen4</text>
+<text x="860" y="591" class="val">42.13% Inkling</text>
+<text x="634" y="626" text-anchor="end" class="row-lbl">SALES-7</text>
+<rect x="642" y="611" width="4.5" height="9" rx="2" fill="var(--qwen-mac)"/>
+<rect x="642" y="622" width="5.6" height="9" rx="2" fill="var(--ink-mac)"/>
+<text x="860" y="620" class="diff-mac">2.14% Qwen4</text>
+<text x="860" y="632" class="val">2.68% Inkling</text>
+<text x="634" y="667" text-anchor="end" class="row-lbl">SALES-5</text>
+<rect x="642" y="652" width="4.6" height="9" rx="2" fill="var(--qwen-mac)"/>
+<rect x="642" y="663" width="5.5" height="9" rx="2" fill="var(--ink-mac)"/>
+<text x="860" y="661" class="diff-mac">2.17% Qwen4</text>
+<text x="860" y="673" class="val">2.60% Inkling</text>
+<text x="634" y="708" text-anchor="end" class="row-lbl">CUAD-14</text>
+<rect x="642" y="693" width="9.9" height="9" rx="2" fill="var(--qwen-mac)"/>
+<rect x="642" y="704" width="169.1" height="9" rx="2" fill="var(--ink-mac)"/>
+<text x="860" y="702" class="diff-mac">4.73% Qwen4</text>
+<text x="860" y="714" class="val">80.53% Inkling</text>
+</svg>

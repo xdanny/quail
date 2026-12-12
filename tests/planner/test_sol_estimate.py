@@ -338,24 +338,27 @@ def test_every_quail_b_query_gets_an_estimate_or_names_what_it_cannot_price():
 
     from quail_b.queries import queries
 
-    config = EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-    estimated, refused = 0, set()
-    for entry in check_query_entries(list(queries(include_draft=True))):
-        with quail.Session(config, tokenizer=TOKENIZER) as session:
-            for name, columns in entry["tables"].items():
-                session.register(name, DocumentProvider.from_table(
-                    check_table(columns), id_col="id"))
-            query = session.sql(entry["sql"])
-            try:
-                estimate = quail.speed_of_light_estimate(
-                    query, _stand_in_answer, label=_stand_in_answer)
-            except NotImplementedError as error:
-                refused.add(str(error).split(";")[0])
-                continue
-            # a table whose plain filters keep none of the stand-in rows
-            # leaves the model nothing to read
-            empty = any(len(store.lengths) == 0
-                        for store in query.token_inputs().values())
-            assert estimate.seconds > 0 or empty
-            estimated += 1
-    assert estimated >= 40, (estimated, sorted(refused))
+    for config in (
+        EngineConfig(model="qwen3-4b-fp8", device="h100-sxm"),
+        EngineConfig(model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"),
+    ):
+        estimated, refused = 0, set()
+        for entry in check_query_entries(list(queries(include_draft=True))):
+            with quail.Session(config, tokenizer=TOKENIZER) as session:
+                for name, columns in entry["tables"].items():
+                    session.register(name, DocumentProvider.from_table(
+                        check_table(columns), id_col="id"))
+                query = session.sql(entry["sql"])
+                try:
+                    estimate = quail.speed_of_light_estimate(
+                        query, _stand_in_answer, label=_stand_in_answer)
+                except NotImplementedError as error:
+                    refused.add(str(error).split(";")[0])
+                    continue
+                # a table whose plain filters keep none of the stand-in rows
+                # leaves the model nothing to read
+                empty = any(len(store.lengths) == 0
+                            for store in query.token_inputs().values())
+                assert estimate.seconds > 0 or empty
+                estimated += 1
+        assert estimated >= 40, (config.backend, estimated, sorted(refused))

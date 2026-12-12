@@ -1,10 +1,10 @@
 name = "apple-m5-pro-64gb"
-mlx_kv_formats = ["nvfp4", "int8", "bf16"]
-mlx_max_concurrent = 8
-mlx_memory_bytes = 40_569_699_104
+splash_kv_formats = ["nvfp4", "int8", "bf16"]
+splash_max_concurrent = 8
+splash_memory_bytes = 40_569_699_104
 mem_bytes = 68_719_476_736
 # Estimated planning coefficients for unified memory and GPU arithmetic.
-# These are not measurements of oMLX or native low-precision instruction rates.
+# The estimates exclude measurements of native low-precision instruction rates.
 hbm_bw = 307e9
 fp4_flops = 20e12
 fp8_flops = 20e12
