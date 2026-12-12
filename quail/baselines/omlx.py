@@ -15,8 +15,8 @@ from types import SimpleNamespace
 import httpx
 from gigatoken import Tokenizer
 
+from quail.backends.hardware import mlx_support
 from quail.baselines.request import RequestBackend
-from quail.specs import SupportResult
 from quail.specs.files import resolve_model_path, tokenizer_file_in
 
 
@@ -199,13 +199,7 @@ class OmlxEngine:
     reset_cache_per_region = False
 
     def supports(self, model, device, gpus):
-        if gpus != 1:
-            return SupportResult.reject("oMLX serves one model on one device")
-        if device.name != "apple-m5-pro-64gb":
-            return SupportResult.reject(f"oMLX does not support device {device.name!r}")
-        if model.role not in self.roles or model.canvas_tokens or model.bidirectional:
-            return SupportResult.reject("oMLX requires a causal generative model")
-        return SupportResult.accept()
+        return mlx_support(model, device, gpus, "oMLX")
 
     def boot(self, spec, allowed_ids, *, device, resources):
         directory = resolve_model_path(

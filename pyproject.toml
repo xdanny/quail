@@ -17,7 +17,10 @@ dependencies = [
     "datasets==5.0.1",
     # progress bars on a terminal and aligned log lines elsewhere
     "rich==15.0.0",
-    # same version as the Modal image; vLLM has Linux wheels only
+]
+
+[project.optional-dependencies]
+cuda = [
     "vllm==0.29.0; sys_platform == 'linux'",
 ]
 
@@ -30,7 +33,11 @@ Repository = "https://github.com/fsdatalab/quail"
 Issues = "https://github.com/fsdatalab/quail/issues"
 
 [dependency-groups]
+benchmark = ["quail-b"]
 dev = [
+    { include-group = "benchmark" },
+    "vllm==0.29.0; sys_platform == 'linux'",
+    "torch",
     # Modal demos and experiments need proxy support behind HTTPS proxies.
     "modal[api-proxy-support]==1.5.4",
     # uploads a finished labeling pass to the public bucket
@@ -39,8 +46,6 @@ dev = [
     "datafusion==55.0.0",
     "matplotlib==3.11.1",
     "pytest==9.1.1",
-    # the quail-b benchmark; bench/ is its runner for Quail
-    "quail-b",
     "ruff==0.12.9",
     "vulture==2.16",
     # the Modal images sync this group: the readout probe reads the

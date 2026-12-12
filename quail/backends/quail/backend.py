@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from quail.backends.base import GpuContext
+from quail.backends.hardware import cuda_support
 from quail.backends.quail.executor.models import supported_archs
 from quail.backends.quail.executor.runtime import QuailModelExecution
 from quail.backends.quail.graph import region_report
@@ -13,7 +14,7 @@ from quail.backends.quail.worker import (
     quail_workers,
     release_quail_request,
 )
-from quail.specs import DEVICES, SupportResult
+from quail.specs import SupportResult
 
 
 class QuailBackend:
@@ -26,9 +27,9 @@ class QuailBackend:
     locates_answers_in_text = True
 
     def supports(self, model, device, gpus: int) -> SupportResult:
-        if device.name not in DEVICES or not DEVICES[device.name].cuda_name:
-            return SupportResult.reject(
-                f"Quail does not support device {device.name!r}")
+        support = cuda_support(model, device, "Quail")
+        if not support.supported:
+            return support
         if model.arch not in supported_archs():
             return SupportResult.reject(
                 f"Quail does not support model {model.name!r}: "

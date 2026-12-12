@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 from gigatoken import Tokenizer
 
+from quail.backends.hardware import mlx_support, native_kv
 from quail.baselines.operators import _generation_counts
 from quail.baselines.request import RequestBackend
 from quail.baselines.splash_constraints import (
@@ -97,7 +98,6 @@ def _hold(path, resources):
     return resolved, record
 
 
-_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 _ACTIVATIONS = frozenset({"auto", "bf16"})
 _CACHED_STATES = frozenset({"", "int8", "exact"})
 _MAX_CONTEXT_TOKENS = 1048576
@@ -116,18 +116,26 @@ def _parse_int_or_auto(name, value, *, minimum=1, allow_auto=True):
     return str(parsed)
 
 
-def _validated_options(limit=None):
-    if limit is None:
-        raw_limit = _setting("MAX_CONCURRENT", 4)
-        try:
-            limit = min(8, max(1, int(raw_limit)))
-        except ValueError as exc:
-            raise ValueError(
-                f"invalid QUAIL_SPLASH_MAX_CONCURRENT: {raw_limit!r}"
-            ) from exc
-    kv_format = str(_setting("KV_FORMAT", "nvfp4")).strip().lower()
-    if kv_format not in _KV_FORMATS:
-        raise ValueError(f"invalid QUAIL_SPLASH_KV_FORMAT: {kv_format!r}")
+def _head_enabled():
+    raw_head = str(_setting("HEAD_TOKENS", "1")).strip().lower()
+    if raw_head in ("1", "true"):
+        return True
+    elif raw_head in ("0", "false"):
+        return False
+    else:
+        raise ValueError(f"invalid QUAIL_SPLASH_HEAD_TOKENS: {raw_head!r}")
+
+
+def launch_options(model, device):
+    support = mlx_support(model, device, 1, "Splash")
+    if not support.supported:
+        raise ValueError(support.reason)
+    raw_limit = _setting("MAX_CONCURRENT", device.mlx_max_concurrent or 1)
+    try:
+        limit = min(8, max(1, int(raw_limit)))
+    except ValueError as exc:
+        raise ValueError(f"invalid QUAIL_SPLASH_MAX_CONCURRENT: {raw_limit!r}") from exc
+    kv_format = native_kv(model, device, _setting("KV_FORMAT", "auto").strip().lower())
     activations = str(_setting("ACTIVATIONS", "bf16")).strip().lower()
     if activations not in _ACTIVATIONS:
         raise ValueError(f"invalid QUAIL_SPLASH_ACTIVATIONS: {activations!r}")
@@ -143,8 +151,9 @@ def _validated_options(limit=None):
             f"QUAIL_SPLASH_MAX_CONTEXT must be <= {_MAX_CONTEXT_TOKENS}, "
             f"got {max_context}"
         )
+    default_memory = device.mlx_memory_bytes or "auto"
     max_memory = _parse_int_or_auto(
-        "MAX_MEMORY", _setting("MAX_MEMORY", 40569699104), minimum=1
+        "MAX_MEMORY", _setting("MAX_MEMORY", default_memory), minimum=1
     )
     max_cache_disk = _parse_int_or_auto(
         "MAX_CACHE_DISK", _setting("MAX_CACHE_DISK", 17179869184), minimum=0
@@ -161,13 +170,6 @@ def _validated_options(limit=None):
             f"QUAIL_SPLASH_CACHE_HISTORY_SPACING must be >= 1, got {spacing}"
         )
     spacing = max(4096, spacing)
-    raw_head = str(_setting("HEAD_TOKENS", "1")).strip().lower()
-    if raw_head in ("1", "true"):
-        head_enabled = True
-    elif raw_head in ("0", "false"):
-        head_enabled = False
-    else:
-        raise ValueError(f"invalid QUAIL_SPLASH_HEAD_TOKENS: {raw_head!r}")
     return {
         "limit": limit,
         "kv_format": kv_format,
@@ -177,7 +179,7 @@ def _validated_options(limit=None):
         "max_memory": max_memory,
         "max_cache_disk": max_cache_disk,
         "spacing": spacing,
-        "head_enabled": head_enabled,
+        "head_enabled": _head_enabled(),
     }
 
 
@@ -240,8 +242,7 @@ def _spawn(command, record, children, stderr_tail=None):
     return process
 
 
-def _command(root, assembly, model, limit, opts=None):
-    opts = _validated_options(limit=limit) if opts is None else opts
+def _command(root, assembly, model, opts):
     persistent = opts["max_cache_disk"] != "0"
     command = [
         str(root / "engine/splash"),
@@ -332,11 +333,7 @@ class SplashClient:
         ):
             raise ValueError(f"incompatible Splash Ready: {ready!r}")
         self.limit = min(limit, ready.max_concurrent_requests)
-        self.head_enabled = (
-            _validated_options(limit=self.limit)["head_enabled"]
-            if head_enabled is None
-            else bool(head_enabled)
-        )
+        self.head_enabled = _head_enabled() if head_enabled is None else head_enabled
         self.special_ids = set(tokenizer._special_tokens().values())
         self.copy_vocab = None
 
@@ -346,7 +343,7 @@ class SplashClient:
     def close(self):
         self.resources.close()
 
-    def _submit(self, item, completed):
+    def _submit(self, item, completed, on_prefill=None):
         wire = self.wire
         provider = item.make_provider() if item.make_provider else None
         frame = wire.RequestFrame(
@@ -378,13 +375,16 @@ class SplashClient:
         tokens = []
 
         def on_event(call, event):
-            nonlocal start
+            nonlocal start, on_prefill
             if isinstance(event, wire.StartEvent):
                 start = event
             elif isinstance(event, wire.TokensEvent):
                 tokens.extend(event.tokens)
                 if provider is not None:
                     provider.commit(event.tokens)
+                if on_prefill is not None and tokens:
+                    on_prefill()
+                    on_prefill = None
 
         def result(call):
             done = call.result()
@@ -464,26 +464,44 @@ class SplashClient:
         ), result
 
     def run(self, items):
-        """Refill free lanes on completion and warm each prefix before its siblings."""
+        """Open sibling lanes after prefill and return results in input order."""
         siblings = defaultdict(list)
+        eligible = []
         for index, item in enumerate(items):
-            siblings[item.group].append(index)
-        eligible = [indices[0] for indices in siblings.values()]
+            if self.head_enabled and 0 < item.head < len(item.prompt):
+                siblings[item.group].append(index)
+            else:
+                eligible.append(index)
+        followers = {
+            group[0]: group[1:] for group in siblings.values() if len(group) > 1
+        }
+        eligible.extend(group[0] for group in siblings.values())
         heapq.heapify(eligible)
         outputs = [None] * len(items)
         pending = {}
         completed = SimpleQueue()
+
+        def release(index):
+            for sibling in followers.pop(index, ()):
+                heapq.heappush(eligible, sibling)
+
         try:
             while eligible or pending:
                 while eligible and len(pending) < self.limit:
                     index = heapq.heappop(eligible)
-                    call, result = self._submit(items[index], completed)
+                    item = items[index]
+                    notify = None
+                    if item.budget and index in followers:
+                        notify = partial(completed.put, index)
+                    call, result = self._submit(item, completed, notify)
                     pending[call] = index, result
                 call = completed.get()
+                if isinstance(call, int):
+                    release(call)
+                    continue
                 index, result = pending.pop(call)
                 outputs[index] = result(call)
-                for sibling in siblings.pop(items[index].group, ())[1:]:
-                    heapq.heappush(eligible, sibling)
+                release(index)
         finally:
             for call in pending:
                 with suppress(Exception):
@@ -596,20 +614,17 @@ class SplashEngine:
     reset_cache_per_region = False
 
     def supports(self, model, device, gpus):
-        if (
-            device.name != "apple-m5-pro-64gb"
-            or gpus != 1
-            or model.role != "generative"
-            or model.canvas_tokens
-            or model.bidirectional
-        ):
-            return SupportResult.reject(
-                "Splash needs one Apple device and a causal model"
-            )
+        support = mlx_support(model, device, gpus, "Splash")
+        if not support.supported:
+            return support
+        try:
+            native_kv(model, device)
+        except ValueError as error:
+            return SupportResult.reject(str(error))
         return SupportResult.accept()
 
     def boot(self, spec, allowed_ids, *, device, resources):
-        opts = _validated_options()
+        opts = launch_options(spec, device)
         limit = opts["limit"]
         root = Path(_setting("ROOT", DEFAULT_ROOT)).expanduser().resolve()
         wire, native = native_modules(root)
@@ -629,7 +644,7 @@ class SplashEngine:
             )
             if isinstance(stops, int):
                 stops = (stops,)
-            command = _command(root, assembly, spec.name, limit)
+            command = _command(root, assembly, spec.name, opts)
             children = owned.enter_context(ExitStack())
             stderr_tail = deque(maxlen=64)
             runtime = native.MultiplexedRuntime(
@@ -662,7 +677,11 @@ class SplashEngine:
         return {
             "client": client,
             "sampling_params": None,
-            "capacity": {"max_num_seqs": client.limit},
+            "capacity": {
+                "max_num_seqs": client.limit,
+                "kv_format": opts["kv_format"],
+                "max_context_tokens": client.ready.max_context_tokens,
+            },
         }, {"kind": "cold"}
 
 

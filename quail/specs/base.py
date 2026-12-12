@@ -148,6 +148,7 @@ class ModelSpec:
     conv_width: int = 0
     checkpoint_layers: int = 0
     sae: SaeSpec | None = None
+    mlx_kv_formats: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.checkpoint_layers and self.checkpoint_layers < self.layers:
@@ -326,8 +327,17 @@ class DeviceSpec:
     mamf_fp8_flops: float = 0.0
     mamf_bf16_flops: float = 0.0
     fp4_flops: float = 0.0
+    mlx_kv_formats: tuple[str, ...] = ()
+    mlx_max_concurrent: int = 0
+    mlx_memory_bytes: int = 0
 
     def __post_init__(self):
+        if self.cuda_name and self.mlx_kv_formats:
+            raise ValueError(f"{self.name}: choose CUDA or MLX")
+        if not 0 <= self.mlx_memory_bytes <= self.mem_bytes:
+            raise ValueError(f"{self.name}: invalid MLX memory budget")
+        if not 0 <= self.mlx_max_concurrent <= 8:
+            raise ValueError(f"{self.name}: invalid MLX concurrency")
         for precision in get_args(Precision):
             if precision != "fp4" and not self.arithmetic_bandwidth(precision) > 0:
                 raise ValueError(

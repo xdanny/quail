@@ -13,7 +13,7 @@ Install Quail on a machine with a
 [supported GPU](/docs/user-guide/models), then start one server:
 
 ```bash
-uv pip install quail-engine
+uv pip install "quail-engine[cuda]"
 quail-server --model qwen3-4b-fp8 --device h100-sxm
 ```
 

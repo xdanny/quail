@@ -31,13 +31,13 @@ we use DataFusion to parse, plan, and run the rest of the SQL.
 [xdanny/quail-mlx](https://github.com/xdanny/quail-mlx) runs SQL with native Splash 1.8.0 or a local oMLX HTTP server. The example uses `Qwen/Qwen4-35B-A3B` (3B active parameters per token), quantized for MLX.
 
 - **Qwen4 oQ6e** passed end-to-end testing with `incoai/Qwen4-35B-A3B-DFlash2`, BF16 activations, NVFP4 KV and INT8 cached states.
-- **Inkling 2 Mini** passed SQL planning only. Its Splash draft is `incoai/Inkling-2-Mini-DFlash2`. Select `int8` or `bf16` KV for Inkling.
+- **Inkling 2 Mini** passed SQL planning only. Its Splash draft is `incoai/Inkling-2-Mini-DFlash2`. Splash selects INT8 KV for Inkling on the M5 Pro.
 
 ```bash
 git clone https://github.com/xdanny/quail-mlx.git
 cd quail-mlx
 uv python install 3.12
-tools/build.sh --python 3.12
+tools/build.sh --python 3.12 --no-dev
 ```
 
 [Install the checkpoint, tokenizer, draft and Splash](docs/apple-silicon-mlx.md)
@@ -66,6 +66,19 @@ with quail.Session(config=config) as session:
 Already sharing the model with other apps? Run `omlx serve --base-path ~/.omlx --headless`
 if the server is stopped and select `backend="omlx"` in the same example.
 For NVIDIA hardware, see the [upstream CUDA quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart).
+
+## Choose a benchmark
+
+Run one command at a time from the checkout. The ticket benchmark uses synthetic data. Add `--plan-only` to check the SQL and tokenizer without loading weights.
+
+| Target | Command |
+| --- | --- |
+| Share a running oMLX server | `.venv/bin/python -m bench omlx --lanes 4` |
+| Start native Splash after unloading other models | `.venv/bin/python -m bench splash --lanes 8 --kv auto` |
+| Run Quail on a local H100 | `.venv/bin/python -m bench cuda --device h100-sxm` |
+| Preview a cloud submission | `.venv/bin/python -m bench modal --query IMDB-4 --dry-run` |
+
+The MLX commands need neither vLLM nor Modal. For local CUDA, build with `tools/build.sh --no-dev --extra cuda`. Add `--group benchmark` to either build for quail-b, then append `--query IMDB-4 --sf 0.1` to a local command. The full development build (`tools/build.sh`) includes the Modal CLI and test dependencies. Remove `--dry-run` to submit to Modal with a configured account.
 
 ## AI functions
 

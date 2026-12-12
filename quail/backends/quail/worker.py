@@ -18,6 +18,7 @@ from typing import Any
 import _quail_native
 
 from quail.backends.base import GpuContext
+from quail.backends.hardware import native_kv
 from quail.backends.quail.executor.arena import KVArena
 from quail.backends.quail.executor.cuda_graphs import PiecewiseGraphs
 from quail.backends.quail.executor.model_loading import load_model
@@ -60,6 +61,7 @@ class LoadedGpu:
         self.torch = torch
         self.F = F
         self.spec = spec
+        self.kv_format = native_kv(spec, device)
         self._warmed = False
 
         set_gpu_index(gpu_index)
@@ -99,7 +101,7 @@ class LoadedGpu:
                              num_pages=full_pages,
                              page_tokens=device.page_tokens,
                              num_kv_heads=spec.num_kv_heads, d_head=spec.d_head,
-                             dtype=torch.bfloat16,
+                             dtype={"bf16": torch.bfloat16}[self.kv_format],
                              layer_kv=spec.kv_shapes,
                              sliding_layers=spec.sliding_layer_set,
                              sliding_window=spec.sliding_window,
@@ -308,6 +310,7 @@ def _boot_record(gpu, cold, warm_s, warm_tier, t_boot):
     kind = "cold" if cold or warm_tier else "warm"
     boot = {
         "kind": kind,
+        "kv_format": gpu.kv_format,
         "load_model_s": round(gpu.load_model_s if cold else 0.0, 2),
         "arena_s": round(gpu.arena_s if cold else 0.0, 2),
         "pipeline_s": round(gpu.pipeline_s if cold else 0.0, 2),
