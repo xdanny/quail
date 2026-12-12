@@ -10,6 +10,7 @@ from quail.backends.quail.executor.models import supported_archs
 from quail.backends.quail.executor.runtime import QuailModelExecution
 from quail.backends.quail.graph import region_report
 from quail.backends.quail.worker import (
+    WorkerState,
     boot_record,
     quail_workers,
     release_quail_request,
@@ -57,6 +58,9 @@ class QuailBackend:
 
     def start(self, context: GpuContext) -> QuailModelExecution:
         return QuailModelExecution(context)
+
+    def create_worker(self, gpu_index, registry):
+        return WorkerState(gpu_index, registry)
 
     def workers(self, config):
         """Return the GPUs' workers for a session's configuration."""

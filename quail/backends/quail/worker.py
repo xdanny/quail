@@ -7,10 +7,8 @@ and sends each its partition of a region's stages
 """
 
 import atexit
-import json
 import sys
 import time
-import traceback
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
@@ -32,17 +30,11 @@ from quail.backends.quail.executor.readout import (
     LetterReadout,
 )
 from quail.backends.quail.executor.warmup import warm_kernels
-from quail.backends.quail.graph import payload_tables, serve_region
+from quail.backends.quail.graph import serve_region
 from quail.backends.resources import freeze_loaded_objects, release_models
 from quail.common import budgets
 from quail.common.tokens import close_documents
-from quail.physical.plan import graph_from_envelope
-from quail.progress import (
-    say,
-    set_answer_sink,
-    set_gpu_index,
-    set_progress_sink,
-)
+from quail.progress import say, set_gpu_index
 from quail.specs.files import resolve_model_path
 
 _WORKERS = None
@@ -375,41 +367,23 @@ class WorkerState:
     """The GPU resources of one worker process."""
 
     gpu_index: int
-    registry_of: Any = None
+    registry: Any
     gpu: LoadedGpu | None = None
-    registry: Any = None
 
+    def boot(self, setup):
+        return _boot_worker(self, setup)
 
-def main(path: str, gpu_index: int, registry_of, describe) -> None:
-    """Run a GPU worker: answer Quail's messages until it is done with us.
+    def serve(self, payload, graph, end, wanted, hinted):
+        serve_region(_execution_state(self.gpu, payload, self.registry),
+                     payload, graph, end, wanted, hinted)
 
-    Args:
-        path: The socket Quail listens at for this worker.
-        gpu_index: Which of the session's GPUs this worker runs.
-        registry_of: Callable(extension module names) that returns the
-            registry of the session's models, devices, and backends.
-        describe: Callable(configuration) that returns what Quail plans
-            the configuration's regions with.
-    """
-    set_gpu_index(gpu_index)
-    state = WorkerState(gpu_index, registry_of=registry_of)
-    end = _quail_native.WorkerEnd(path)
-    while (message := end.next()) is not None:
-        try:
-            if message[0] == "describe":
-                end.described(json.dumps(describe(json.loads(message[1]))))
-            elif message[0] == "boot":
-                end.booted(json.dumps(_boot_worker(state, json.loads(message[1]))))
-            elif message[0] == "region":
-                _serve_region(state, json.loads(message[1]), message[2], end)
-        except Exception:
-            end.fail(traceback.format_exc())
+    def close(self):
+        if self.gpu is not None:
+            self.gpu.close()
 
 
 def _boot_worker(state, setup) -> dict:
-    """Prepare this worker's GPU for a plan; returns the boot record."""
-    if state.registry is None:
-        state.registry = state.registry_of(setup["extensions"])
+    """Prepare a CUDA worker for a plan and return its boot record."""
     registry = state.registry
     spec = registry.model(setup["model"])
     gpu, state.gpu = state.gpu, None
@@ -422,23 +396,6 @@ def _boot_worker(state, setup) -> dict:
         model_path=(setup["model_path"]
                     or resolve_model_path(spec.hf_name, spec.revision)))
     return boot
-
-
-def _serve_region(state, region, tables, end) -> None:
-    """Serve one region's stages on this worker's GPU until the region ends."""
-    payload = {**region["query"], **payload_tables(tables)}
-    graph = graph_from_envelope(payload["physical_plan"])
-    progress, answers = region["listening"]
-    if progress:
-        set_progress_sink(lambda *event: end.ask(json.dumps({"progress": event})))
-    if answers:
-        set_answer_sink(lambda event: end.ask(json.dumps({"answer": [event]})))
-    try:
-        serve_region(_execution_state(state.gpu, payload, state.registry),
-                     payload, graph, end, region["wanted"], region["hinted"])
-    finally:
-        set_progress_sink(None)
-        set_answer_sink(None)
 
 
 def _close_workers():

@@ -4,16 +4,20 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
-from helpers.sessions import CONFIG
+from helpers.oracle import Oracle
+from helpers.sessions import CONFIG, TOKENIZER
 
 import quail
 import quail.remote.client
@@ -43,7 +47,7 @@ class _Client(flight.FlightClient):
 
 
 @contextlib.contextmanager
-def serving(data, delay=0.0, token="", chunk_tokens=0):
+def serving(data, delay=0.0, token="", chunk_tokens=0, config=CONFIG):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -51,19 +55,27 @@ def serving(data, delay=0.0, token="", chunk_tokens=0):
         delay: Seconds each filter answer takes.
         token: The server's token; without one it takes every call.
         chunk_tokens: The workers' forward pass size; the plan's when 0.
+        config: Use the production worker for a request backend.
     """
     options = flight.FlightCallOptions(headers=[] if not token else [
         (b"authorization", f"Bearer {token}".encode())])
     with socket.socket() as found:
         found.bind(("127.0.0.1", 0))
         port = found.getsockname()[1]
+    env = dict(os.environ, QUAIL_SERVER_TOKEN=token)
+    if config == CONFIG:
+        env.update(QUAIL_WORKER=f"{sys.executable} {WORKER}",
+                   QUAIL_ORACLE_DELAY=str(delay),
+                   QUAIL_ORACLE_CHUNK_TOKENS=str(chunk_tokens))
+    else:
+        env.pop("QUAIL_WORKER", None)
+        env["QUAIL_MLX_MODELS_DIR"] = str(data.parent)
+        (data.parent / config.model).symlink_to(TOKENIZER, target_is_directory=True)
     server = subprocess.Popen(
-        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+        [str(SERVER), "--model", config.model, "--device", config.device,
+         "--backend", config.backend,
          "--listen", f"127.0.0.1:{port}", "--data", str(data)],
-        env={**os.environ, "QUAIL_WORKER": f"{sys.executable} {WORKER}",
-             "QUAIL_ORACLE_DELAY": str(delay),
-             "QUAIL_ORACLE_CHUNK_TOKENS": str(chunk_tokens),
-             "QUAIL_SERVER_TOKEN": token})
+        env=env)
     try:
         client = _Client(f"grpc://127.0.0.1:{port}")
         deadline = time.monotonic() + 60
@@ -83,6 +95,155 @@ def serving(data, delay=0.0, token="", chunk_tokens=0):
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+@pytest.fixture
+def completions(monkeypatch):
+    """Serve the oracle's answers at the oMLX HTTP boundary."""
+    def answer(kind, prompt, texts):
+        if kind == "filter":
+            keep = "review 0 " in prompt or "order broke" in prompt
+            return "TRUE" if keep else "FALSE"
+        return "summary"
+
+    truth = Oracle(truth=answer)
+    requests = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def respond(self, value):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(value).encode())
+
+        def do_GET(self):  # noqa: N802
+            self.respond({"data": [{"id": "test-model"}]})
+
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            kind = "filter" if "logit_bias" in body else "map"
+            answer = truth.truth(kind, body["prompt"], ())
+            self.respond({"choices": [{"text": answer}],
+                          "usage": {"prompt_tokens": 25, "completion_tokens": 1}})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as http:
+        thread = Thread(target=http.serve_forever)
+        thread.start()
+        try:
+            monkeypatch.setenv("QUAIL_OMLX_BASE_URL",
+                               f"http://127.0.0.1:{http.server_port}")
+            monkeypatch.setenv("QUAIL_OMLX_MODEL", "test-model")
+            monkeypatch.setenv("QUAIL_OMLX_API_KEY", "")
+            monkeypatch.setenv("QUAIL_OMLX_MAX_CONCURRENCY", "3")
+            yield requests
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def test_flight_reuses_one_omlx_worker_across_clients(tmp_path, completions):
+    config = quail.EngineConfig(backend="omlx", model="qwen4-35b-oq6e-mtp",
+                                device="apple-m5-pro-64gb")
+    with serving(tmp_path / "runs", config=config) as client:
+        with quail.Session.connect(client.endpoint) as session:
+            assert session.config == config
+            assert "ModelRegionExec" in session.sql(QUERY).explain()
+            assert not completions
+            run = session.sql(QUERY).submit()
+            assert run.result().collect().column(0).to_pylist() == ["r0"]
+            report, = run.report()
+            assert report["backend"] == "omlx" and report["boot_kind"] == "cold"
+            assert report["backend_metrics"]["requests"] == 6
+            assert report["backend_metrics"]["capacity"]["max_num_seqs"] == 3
+        with quail.Session.connect(client.endpoint) as session:
+            run = session.sql(
+                "SELECT AI.MAP(r.body, 'Summarize.', 12) AS answer FROM reviews r"
+            ).submit()
+            assert run.result().collect().column(0).to_pylist() == ["summary"] * 6
+            assert run.report()[0]["boot_kind"] == "warm"
+        assert completions.count("/v1/models") == 1
+        assert completions.count("/v1/completions") == 12
+
+
+def test_server_benchmark_reads_the_workers_capacity_and_cache_counts(
+        tmp_path, completions, monkeypatch, capsys):
+    from bench import __main__ as benchmark
+
+    config = quail.EngineConfig(backend="omlx", model="qwen4-35b-oq6e-mtp",
+                                device="apple-m5-pro-64gb")
+    with serving(tmp_path / "runs", config=config) as client:
+        monkeypatch.setattr(sys, "argv", [
+            "bench", "server", "--endpoint", client.endpoint, "--rows", "2",
+        ])
+        benchmark.main()
+        output = capsys.readouterr().out
+        assert output.count("filter disagreements 0") == 2
+        assert output.count("'max_num_seqs': 3") == 4
+        assert output.count("warm {") == 3
+        assert output.count("cached tokens 0") == 4
+        assert completions.count("/v1/completions") == 8
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+
+
+def test_native_flight_scores_and_generates_without_an_http_server(
+        tmp_path, monkeypatch):
+    from quail.baselines import splash
+
+    try:
+        root = splash.splash_root()
+    except FileNotFoundError:
+        pytest.skip("install Splash 1.8.0 for the native transport tests")
+    (tmp_path / "server").symlink_to(root / "server", target_is_directory=True)
+    binary = tmp_path / "engine/splash"
+    binary.parent.mkdir()
+    program = shlex.join([sys.executable, str(WORKER.with_name("splash_oracle.py"))])
+    binary.write_text(f'#!/bin/sh\nexec {program} "$@"\n')
+    binary.chmod(0o700)
+    assembly = tmp_path / "models/.resolved/test"
+    assembly.mkdir(parents=True)
+    (assembly / "model.json").write_text("{}")
+    (assembly / "tokenizer").symlink_to(TOKENIZER, target_is_directory=True)
+    monkeypatch.setenv("QUAIL_SPLASH_ROOT", str(tmp_path))
+    monkeypatch.setenv("QUAIL_SPLASH_MODEL_DIR", str(assembly))
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CACHE_DISK", "0")
+    monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "auto")
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "4")
+    monkeypatch.setenv("OMLX_BASE_PATH", str(tmp_path / "unused"))
+    config = quail.EngineConfig(backend="splash", model="qwen4-35b-oq6e-mtp",
+                                device="apple-m5-pro-64gb")
+    with serving(tmp_path / "runs", config=config) as client:
+        with quail.Session.connect(client.endpoint) as session:
+            run = session.sql(QUERY).submit(timeout_s=15)
+            assert run.result().collect().column(0).to_pylist() == ["r0"]
+            report, = run.report()
+            assert report["backend"] == "splash" and report["boot_kind"] == "cold"
+            metrics = report["backend_metrics"]
+            assert metrics["scored_requests"] == 6 and metrics["generated_tokens"] == 0
+            assert metrics["capacity"]["max_num_seqs"] == 2
+            assert metrics["capacity"]["kv_format"] == "nvfp4"
+        with quail.Session.connect(client.endpoint) as session:
+            run = session.sql(
+                "SELECT AI.MAP(r.body, 'Summarize.', 12) AS answer FROM reviews r"
+            ).submit(timeout_s=15)
+            assert run.result().collect().column(0).to_pylist() == ["summary"] * 6
+            assert run.report()[0]["boot_kind"] == "warm"
+
+
+def test_native_flight_plans_before_opening_splash_and_reports_a_missing_runtime(
+        tmp_path, monkeypatch):
+    config = quail.EngineConfig(backend="splash", model="qwen4-35b-oq6e-mtp",
+                                device="apple-m5-pro-64gb")
+    monkeypatch.setenv("QUAIL_SPLASH_ROOT", str(tmp_path / "absent"))
+    monkeypatch.delenv("QUAIL_SPLASH_MODELS_DIR", raising=False)
+    monkeypatch.delenv("QUAIL_SPLASH_MODEL_DIR", raising=False)
+    monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "auto")
+    with serving(tmp_path / "runs", config=config) as client, quail.Session.connect(
+            client.endpoint) as session:
+        assert session.config == config
+        assert "ModelRegionExec" in session.sql(QUERY).explain()
+        with pytest.raises(quail.QueryFailedError, match="QUAIL_SPLASH_ROOT"):
+            session.sql(QUERY).collect()
+        assert session.sql("SELECT 1").collect().column(0).to_pylist() == [1]
 
 
 def _act(client, name, body) -> dict | list:
@@ -189,6 +350,8 @@ def test_a_server_with_a_token_refuses_a_call_without_it(tmp_path):
     with serving(tmp_path, token="secret") as client:
         with pytest.raises(flight.FlightUnauthenticatedError):
             _act(client, "list", "")
+        with pytest.raises(flight.FlightUnauthenticatedError):
+            quail.Session.connect(client.endpoint)
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
             with pytest.raises(flight.FlightUnauthenticatedError):
                 session.sql("SELECT 1").submit()

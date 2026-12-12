@@ -5,7 +5,6 @@ import subprocess
 import sys
 from contextlib import ExitStack
 from dataclasses import replace
-from pathlib import Path
 from queue import Queue
 from threading import Thread
 from types import SimpleNamespace
@@ -41,8 +40,9 @@ ROOT = 0xFFFFFFFF
 
 @pytest.fixture
 def modules(monkeypatch):
-    root = Path(splash._setting("ROOT", splash.DEFAULT_ROOT))
-    if not (root / "server/runtime.py").is_file():
+    try:
+        root = splash.splash_root()
+    except FileNotFoundError:
         pytest.skip("install Splash 1.8.0 for the native transport tests")
     monkeypatch.setitem(sys.modules, "llguidance", None)
     return splash.native_modules(root)
@@ -527,7 +527,7 @@ def test_model_resolution_and_launch_flags(monkeypatch, tmp_path):
             monkeypatch.delenv("QUAIL_SPLASH_DRAFT_MODEL", raising=False)
         else:
             monkeypatch.setenv("QUAIL_SPLASH_DRAFT_MODEL", draft)
-        assert splash._model_directory(root, target, MODEL) == prepared
+        assert splash._model_directory(root, target, MODELS[MODEL]) == prepared
         command = commands[-1]
         assert command[:6] == [
             str(root / "python/bin/python3"),
@@ -540,10 +540,15 @@ def test_model_resolution_and_launch_flags(monkeypatch, tmp_path):
         assert command[6:] == (
             [] if draft in ("off", "none") else ["--draft-model", draft or str(auto)]
         )
+    inkling = MODELS["inkling-2-mini-native"]
+    draft = tmp_path / "drafts" / "inkling-2-mini-dflash2"
+    draft.mkdir(parents=True)
+    monkeypatch.delenv("QUAIL_SPLASH_DRAFT_MODEL")
+    splash._model_directory(root, target.parent / inkling.name, inkling)
+    assert commands[-1][-2:] == ["--draft-model", str(draft)]
     monkeypatch.setenv("QUAIL_SPLASH_MODEL_DIR", str(prepared))
-    assert (
-        splash._model_directory(root, target, MODEL) == prepared and len(commands) == 4
-    )
+    assert splash._model_directory(root, target, MODELS[MODEL]) == prepared
+    assert len(commands) == 5
     monkeypatch.setenv("QUAIL_SPLASH_CACHE_HISTORY_SPACING", "23")
     monkeypatch.setenv("QUAIL_SPLASH_CACHE_DIR", str(tmp_path / "private"))
     command = splash._command(root, prepared, MODEL, launch_options())
@@ -852,7 +857,7 @@ def test_splash_benchmark_plans_without_cuda_or_modal(monkeypatch, capsys):
     for package in ("vllm", "torch", "modal"):
         monkeypatch.setitem(sys.modules, package, None)
     monkeypatch.setattr(
-        "quail.api.session.resolve_model_path", lambda *a, **kw: TOKENIZER
+        "quail.specs.mlx.resolve_model_path", lambda *a, **kw: TOKENIZER
     )
     monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "4")
     monkeypatch.setenv("QUAIL_SPLASH_KV_FORMAT", "auto")
@@ -865,3 +870,67 @@ def test_splash_benchmark_plans_without_cuda_or_modal(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "'limit': 3" in output and "'kv_format': 'bf16'" in output
     assert output.count("physical: backend=splash") == 2
+
+
+def test_splash_plans_with_the_selected_checkpoint_or_assembly(tmp_path, monkeypatch):
+    from bench import __main__ as benchmark
+
+    directory = tmp_path / "source"
+    directory.mkdir()
+    target = directory / MODEL
+    target.symlink_to(TOKENIZER, target_is_directory=True)
+    monkeypatch.delenv("QUAIL_SPLASH_MODEL_DIR", raising=False)
+    monkeypatch.setenv("QUAIL_SPLASH_MODELS_DIR", str(tmp_path / "missing"))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["bench", "splash", "--models-dir", str(directory), "--plan-only"],
+    )
+    benchmark.main()
+    assembly = tmp_path / "assembly"
+    assembly.mkdir()
+    (assembly / "tokenizer").symlink_to(TOKENIZER, target_is_directory=True)
+    monkeypatch.setenv("QUAIL_SPLASH_MODEL_DIR", str(assembly))
+    with quail.Session(CONFIG) as session:
+        assert session.tokenizer_file == str(TOKENIZER / "tokenizer.json")
+
+
+def test_benchmark_refuses_a_second_copy_before_loading_weights(tmp_path, monkeypatch):
+    from bench import __main__ as benchmark
+
+    target = tmp_path / MODEL
+    target.mkdir()
+    (target / "weights.safetensors").touch()
+    monkeypatch.setattr(splash.sys, "platform", "darwin")
+    monkeypatch.setattr(splash.shutil, "which", lambda _: "lsof")
+    monkeypatch.setattr(
+        splash.subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=b"777"),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["bench", "splash", "--models-dir", str(tmp_path)]
+    )
+    with pytest.raises(SystemExit, match="Another process"):
+        benchmark.main()
+
+
+def test_splash_uses_quail_files_without_reading_omlx_settings(tmp_path, monkeypatch):
+    from quail.specs.mlx import draft_directory, model_directory
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("QUAIL_SPLASH_MODEL_DIR", "QUAIL_MLX_MODELS_DIR",
+                 "QUAIL_SPLASH_MODELS_DIR", "QUAIL_SPLASH_DRAFT_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OMLX_BASE_PATH", str(tmp_path / ".omlx"))
+    old = tmp_path / ".omlx/models" / MODEL
+    old.mkdir(parents=True)
+    (tmp_path / ".omlx/settings.json").write_text("unreadable")
+    assert model_directory(MODELS[MODEL], "splash") == old
+    source = tmp_path / ".quail/models" / MODEL
+    source.parent.mkdir(parents=True)
+    source.symlink_to(TOKENIZER, target_is_directory=True)
+    draft = tmp_path / ".quail/drafts" / MODELS[MODEL].mlx_draft
+    draft.mkdir(parents=True)
+    assert model_directory(MODELS[MODEL], "splash") == source
+    assert draft_directory(MODELS[MODEL], source) == draft
+    with quail.Session(CONFIG) as session:
+        assert session.tokenizer_file == str(TOKENIZER / "tokenizer.json")

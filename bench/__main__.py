@@ -1,31 +1,95 @@
-"""Run a local SQL benchmark or a quail-b query on one target."""
+"""Benchmark Quail Server, a local engine or a Modal job."""
 
 import argparse
-import os
 import shlex
 import subprocess
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from importlib.util import find_spec
 
 
-def arguments():
-    parser = argparse.ArgumentParser(prog="python -m bench", description=__doc__)
+def _engine_arguments(command, mode):
+    apple = mode in ("omlx", "splash")
+    command.add_argument(
+        "--model", default="qwen4-35b-oq6e-mtp" if apple else "qwen3-4b-fp8"
+    )
+    command.add_argument(
+        "--device", default="apple-m5-pro-64gb" if apple else "h100-sxm"
+    )
+    if apple:
+        command.add_argument(
+            "--lanes",
+            type=int,
+            help=(
+                "maximum native requests" if mode == "splash" else "oMLX HTTP clients"
+            ),
+        )
+        command.add_argument("--models-dir", help="parent of the local checkpoints")
+    if mode == "omlx":
+        command.add_argument("--base-url", help="existing oMLX server URL")
+    if mode == "splash":
+        command.add_argument("--kv", choices=("auto", "nvfp4", "int8", "bf16"))
+
+
+def mlx_settings(args):
+    values = {}
+    if args.models_dir:
+        values["QUAIL_MLX_MODELS_DIR"] = args.models_dir
+        if args.mode == "splash":
+            values["QUAIL_SPLASH_MODELS_DIR"] = args.models_dir
+    if args.mode == "splash":
+        if args.lanes:
+            values["QUAIL_SPLASH_MAX_CONCURRENT"] = str(args.lanes)
+        if args.kv:
+            values["QUAIL_SPLASH_KV_FORMAT"] = args.kv
+    else:
+        if args.lanes:
+            values["QUAIL_OMLX_MAX_CONCURRENCY"] = str(args.lanes)
+        if args.base_url:
+            values["QUAIL_OMLX_BASE_URL"] = args.base_url
+    return values
+
+
+def arguments(argv=None, *, serving=False):
+    description = "Start Quail Server." if serving else __doc__
+    parser = argparse.ArgumentParser(
+        prog="tools/serve" if serving else "tools/bench",
+        description=f"{description} The default mode is splash.",
+    )
     modes = parser.add_subparsers(dest="mode", required=True)
     for mode, help_text in (
-        ("omlx", "reuse a running oMLX server"),
         ("splash", "start one native Splash engine"),
+        ("omlx", "reuse a running oMLX server"),
         ("cuda", "run Quail on a local CUDA GPU"),
+        ("server", "send SQL to a running Quail Server over Arrow Flight"),
         ("modal", "submit quail-b to Modal"),
     ):
+        if serving and mode not in ("splash", "cuda"):
+            continue
         command = modes.add_parser(mode, help=help_text)
-        apple = mode in ("omlx", "splash")
-        command.add_argument(
-            "--model", default="qwen4-35b-oq6e-mtp" if apple else "qwen3-4b-fp8"
-        )
-        command.add_argument(
-            "--device", default="apple-m5-pro-64gb" if apple else "h100-sxm"
-        )
+        if mode != "server":
+            _engine_arguments(command, mode)
+        if serving:
+            command.add_argument("--listen", default="127.0.0.1:50051")
+            command.add_argument("--data", default="quail-server-data")
+            if mode == "cuda":
+                command.add_argument(
+                    "--gpus", type=int, choices=(1, 2, 4, 8), default=1
+                )
+            continue
+        if mode != "modal":
+            command.add_argument(
+                "--rows", type=int, help="synthetic tickets (default 16)"
+            )
+            command.add_argument(
+                "--plan-only",
+                action="store_true",
+                help="explain synthetic SQL without inference",
+            )
+        if mode == "server":
+            command.add_argument("--endpoint", default="grpc://127.0.0.1:50051")
+            continue
         command.add_argument(
             "--query", help="comma-separated quail-b IDs", required=mode == "modal"
         )
@@ -34,20 +98,27 @@ def arguments():
         if mode == "modal":
             command.add_argument("--dry-run", action="store_true")
         else:
-            command.add_argument(
-                "--rows", type=int, help="synthetic tickets (default 16)"
-            )
-            command.add_argument(
-                "--plan-only",
-                action="store_true",
-                help="explain synthetic SQL without loading weights",
-            )
             command.add_argument("--data-dir", help="local quail-b Parquet files")
-        if apple:
-            command.add_argument("--lanes", type=int)
-        if mode == "splash":
-            command.add_argument("--kv", choices=("auto", "nvfp4", "int8", "bf16"))
-    args = parser.parse_args()
+        if mode in ("omlx", "splash"):
+            command.add_argument(
+                "--check", action="store_true", help="check the setup without inference"
+            )
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["splash", *argv]
+    args = parser.parse_args(argv)
+    if (
+        args.mode in ("omlx", "splash")
+        and args.lanes is not None
+        and (args.lanes < 1 or (args.mode == "splash" and args.lanes > 8))
+    ):
+        parser.error("--lanes must be positive and Splash supports at most 8")
+    if serving:
+        return args
+    if args.mode != "modal" and args.rows is not None and args.rows < 1:
+        parser.error("--rows must be positive")
+    if args.mode == "server":
+        return args
     if args.query is not None:
         ids = [value.strip() for value in args.query.split(",")]
         if not all(ids):
@@ -59,22 +130,10 @@ def arguments():
         parser.error("--rows and --plan-only apply to synthetic tickets")
     if not args.query and (args.sf or args.output_dir or args.data_dir):
         parser.error("--sf, --output-dir and --data-dir require --query")
-    if args.rows is not None and args.rows < 1:
-        parser.error("--rows must be positive")
-    if args.mode in ("omlx", "splash") and args.lanes is not None:
-        if args.lanes < 1 or (args.mode == "splash" and args.lanes > 8):
-            parser.error("--lanes must be positive and Splash supports at most 8")
-        key = (
-            "QUAIL_SPLASH_MAX_CONCURRENT"
-            if args.mode == "splash"
-            else "QUAIL_OMLX_MAX_CONCURRENCY"
-        )
-        os.environ[key] = str(args.lanes)
-    if args.mode == "splash":
-        if args.kv:
-            os.environ["QUAIL_SPLASH_KV_FORMAT"] = args.kv
-        os.environ.setdefault("QUAIL_SPLASH_MAX_CACHE_DISK", "0")
-
+    if getattr(args, "check", False) and (
+        args.plan_only or args.query or args.rows is not None
+    ):
+        parser.error("--check runs without --plan-only, --query or --rows")
     return args
 
 
@@ -83,6 +142,11 @@ def main():
     if args.mode == "modal":
         launch_modal(args)
         return
+    if args.mode == "server":
+        from bench.local import run_server
+
+        run_server(args.endpoint, args.rows or 16, args.plan_only)
+        return
     from quail import EngineConfig
 
     config = EngineConfig(
@@ -90,15 +154,17 @@ def main():
         device=args.device,
         model=args.model,
     )
-    if args.mode == "splash":
-        from quail.baselines.splash import launch_options
-        from quail.specs import DEVICES, MODELS
+    setup = nullcontext()
+    if args.mode in ("splash", "omlx"):
+        from bench.mlx import environment
 
-        try:
-            options = launch_options(MODELS[config.model], DEVICES[config.device])
-        except (KeyError, ValueError) as error:
-            raise SystemExit(f"Invalid Splash configuration: {error}") from error
-        print("Splash", options)
+        setup = environment(args, mlx_settings(args))
+    with setup:
+        if not getattr(args, "check", False):
+            run_local(args, config)
+
+
+def run_local(args, config):
     if args.query:
         if find_spec("quail_b") is None:
             raise SystemExit(
@@ -117,9 +183,11 @@ def main():
         )
         print(f"saved {directory}")
     else:
+        import quail
         from bench.local import run_tickets
 
-        run_tickets(config, args.rows or 16, args.plan_only)
+        with quail.Session(config) as session:
+            run_tickets(session, args.rows or 16, args.plan_only)
 
 
 def launch_modal(args):
@@ -144,7 +212,21 @@ def launch_modal(args):
     if args.output_dir:
         command.extend(["--output-dir", args.output_dir])
     if args.dry_run:
-        print(shlex.join(command))
+        launch = [
+            "tools/bench",
+            "modal",
+            "--model",
+            args.model,
+            "--device",
+            args.device,
+            "--query",
+            args.query,
+            "--sf",
+            str(args.sf or 0.1),
+        ]
+        if args.output_dir:
+            launch.extend(["--output-dir", args.output_dir])
+        print(shlex.join(launch))
     elif find_spec("modal") is None:
         raise SystemExit("Run tools/build.sh to install the Modal CLI")
     else:

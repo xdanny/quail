@@ -149,6 +149,7 @@ class ModelSpec:
     checkpoint_layers: int = 0
     sae: SaeSpec | None = None
     mlx_kv_formats: tuple[str, ...] = ()
+    mlx_draft: str | None = None
 
     def __post_init__(self):
         if self.checkpoint_layers and self.checkpoint_layers < self.layers:

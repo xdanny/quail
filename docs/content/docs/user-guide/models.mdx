@@ -2,7 +2,7 @@
 title: Models and GPUs
 ---
 
-On Apple Silicon, choose a local checkpoint and a Python request backend. On
+On Apple Silicon, run Quail Server with native Splash. On
 NVIDIA GPUs, start with Qwen3 4B on an H100 unless your query needs a
 specialized model.
 
@@ -13,7 +13,8 @@ specialized model.
 | Qwen4-35B-A3B oQ6e | `qwen4-35b-oq6e-mtp` | End-to-end SQL on an M5 Pro with 64 GB, using the Inco AI DFlash2 draft. |
 | Inkling 2 Mini | `inkling-2-mini-native` | SQL planning only. For Splash, select `int8` or `bf16` KV. |
 
-Use `backend="splash"` to run locally or `backend="omlx"` to share an HTTP server.
+Run `tools/serve` for native Splash and use `quail.Session.connect()` on the client.
+For in-process SQL, select native Splash or the optional oMLX HTTP adapter.
 Both accept the bundled `apple-m5-pro-64gb` planning profile. Qwen4 used about
 40 GB on the benchmark Mac. Fit `QUAIL_SPLASH_MAX_MEMORY` to your Mac and unload
 Qwen4 from oMLX before using Splash on a 64 GB machine. Both backends support

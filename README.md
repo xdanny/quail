@@ -26,22 +26,29 @@ we use DataFusion to parse, plan, and run the rest of the SQL.
 [QUAIL-B](https://github.com/fsdatalab/quail-bench) |
 [When to use Quail](https://fsdatalab.github.io/quail/docs/when-to-use)
 
-## Apple Silicon (MLX / Splash / oMLX)
+## Run Quail Server on Apple Silicon
 
-[xdanny/quail-mlx](https://github.com/xdanny/quail-mlx) runs SQL with native Splash 1.8.0 or a local oMLX HTTP server. The example uses `Qwen/Qwen4-35B-A3B` (3B active parameters per token), quantized for MLX.
+Start Quail Server once and submit SQL over Arrow Flight. Quail runs native Splash on the Mac. The server needs no oMLX, vLLM, Torch or Modal installation. The same client can connect to a Quail Server running CUDA.
 
-- **Qwen4 oQ6e** passed end-to-end testing with `incoai/Qwen4-35B-A3B-DFlash2`, BF16 activations, NVFP4 KV and INT8 cached states.
-- **Inkling 2 Mini** passed SQL planning only. Its Splash draft is `incoai/Inkling-2-Mini-DFlash2`. Splash selects INT8 KV for Inkling on the M5 Pro.
+Install `uv`, Rust, Xcode Command Line Tools, [Splash 1.8.0 and the model files](docs/apple-silicon-mlx.md). The default profile uses Qwen4 oQ6e with a DFlash2 draft on a 64 GB M5 Pro.
 
 ```bash
 git clone https://github.com/xdanny/quail-mlx.git
 cd quail-mlx
-uv python install 3.12
-tools/build.sh --python 3.12 --no-dev
+tools/bench --check
+tools/serve
 ```
 
-[Install the checkpoint, tokenizer, draft and Splash](docs/apple-silicon-mlx.md)
-first. Qwen4 used about 40 GB on the benchmark Mac. Unload it from oMLX before running Splash on a 64 GB Mac. Run the example with `.venv/bin/python`.
+The check prepares the checkpoint and validates the tokenizer. The server listens on `127.0.0.1:50051`. It loads weights on the first AI query and keeps one engine warm across clients. Free memory before running inference. Qwen4 used about 40 GB on the benchmark Mac.
+
+In a second terminal, run the benchmark from the checkout. The first command only asks the server to explain the queries. The second runs inference.
+
+```bash
+tools/bench server --plan-only
+tools/bench server --rows 24
+```
+
+Use `.venv-server/bin/python` for the client after running the benchmark. The server supplies the model, device and backend.
 
 ```python
 import pyarrow as pa
@@ -51,34 +58,29 @@ reviews = pa.table({
     "id": ["r1", "r2"],
     "body": ["I loved the ending.", "The music was too loud."],
 })
-config = quail.EngineConfig(
-    backend="splash", model="qwen4-35b-oq6e-mtp", device="apple-m5-pro-64gb"
-)
-with quail.Session(config=config) as session:
+with quail.Session.connect() as session:
     session.register("reviews", reviews, id_col="id")
     sql = """SELECT r.id FROM reviews r
              WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))"""
-    result = session.sql(sql).run()
-    print(result.report)
-    print(result.collect().to_pylist())
+    run = session.sql(sql).submit()
+    print(run.result().collect().to_pylist())
+    print(run.report())
 ```
 
-Already sharing the model with other apps? Run `omlx serve --base-path ~/.omlx --headless`
-if the server is stopped and select `backend="omlx"` in the same example.
-For NVIDIA hardware, see the [upstream CUDA quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart).
+## Choose a target
 
-## Choose a benchmark
-
-Run one command at a time from the checkout. The ticket benchmark uses synthetic data. Add `--plan-only` to check the SQL and tokenizer without loading weights.
-
-| Target | Command |
+| Task | Command |
 | --- | --- |
-| Share a running oMLX server | `.venv/bin/python -m bench omlx --lanes 4` |
-| Start native Splash after unloading other models | `.venv/bin/python -m bench splash --lanes 8 --kv auto` |
-| Run Quail on a local H100 | `.venv/bin/python -m bench cuda --device h100-sxm` |
-| Preview a cloud submission | `.venv/bin/python -m bench modal --query IMDB-4 --dry-run` |
+| Start Quail Server on a Mac | `tools/serve splash --lanes 8 --kv auto` |
+| Start Quail Server on an H100 | `tools/serve cuda --device h100-sxm` |
+| Benchmark either server | `tools/bench server --endpoint grpc://127.0.0.1:50051 --rows 24` |
+| Run a local benchmark in one process | `tools/bench splash --rows 24` |
+| Run a local quail-b query | `tools/bench splash --query IMDB-4 --sf 0.1` |
+| Preview a cloud submission | `tools/bench modal --query IMDB-4 --dry-run` |
 
-The MLX commands need neither vLLM nor Modal. For local CUDA, build with `tools/build.sh --no-dev --extra cuda`. Add `--group benchmark` to either build for quail-b, then append `--query IMDB-4 --sf 0.1` to a local command. The full development build (`tools/build.sh`) includes the Modal CLI and test dependencies. Remove `--dry-run` to submit to Modal with a configured account.
+The launchers select dependencies from `uv.lock`. The client uses `.venv-server`, Splash uses `.venv-mlx`, CUDA uses `.venv-cuda`, and Modal uses `.venv-modal`. Local quail-b runs and Modal submissions require access to the private quail-b repository. Modal runs benchmark jobs on cloud GPUs. The Flight client works with a running Quail Server.
+
+Run only one engine per checkpoint. Stop the native server before starting an in-process benchmark on the same weights. See the [Mac guide](docs/apple-silicon-mlx.md) for supported operations, memory limits and existing HTTP setups.
 
 ## AI functions
 
@@ -103,13 +105,6 @@ lists the models and the GPU each one needs. They include Qwen3, Qwen3.5
 models mammoth-1 and elephant-1. mammoth-1 and elephant-1 are fine-tunes
 of Qwen3.5 27B and 9B, and run `AI.IF` filters, `AI.SCORE`, and
 `AI.CLASSIFY` on H100 and B200.
-
-## Quail Server
-
-[Quail Server](https://fsdatalab.github.io/quail/docs/user-guide/server)
-runs your queries on a remote GPU. Start `quail-server` on the GPU
-machine, and pass its address as `endpoint` when you create the session.
-The server keeps a submitted query running after the client disconnects.
 
 ## Rust
 

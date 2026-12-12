@@ -18,6 +18,8 @@ def resolve_model_path(model_name: str, revision: str | None = None, *,
     path = Path(model_name).expanduser()
     if path.is_dir():
         return str(path.resolve())
+    if path.is_absolute():
+        raise FileNotFoundError(f"Local model directory is missing: {path}")
     from huggingface_hub import snapshot_download
 
     patterns = ["*.json", "*.model", "*.txt", "*.tiktoken"]

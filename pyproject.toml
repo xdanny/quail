@@ -34,12 +34,14 @@ Issues = "https://github.com/fsdatalab/quail/issues"
 
 [dependency-groups]
 benchmark = ["quail-b"]
-dev = [
+modal = [
     { include-group = "benchmark" },
+    "modal[api-proxy-support]==1.5.4",
+]
+dev = [
+    { include-group = "modal" },
     "vllm==0.29.0; sys_platform == 'linux'",
     "torch",
-    # Modal demos and experiments need proxy support behind HTTPS proxies.
-    "modal[api-proxy-support]==1.5.4",
     # uploads a finished labeling pass to the public bucket
     "boto3==1.43.89",
     # a datafusion-python table, which Session.register reads through FFI

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,9 +13,11 @@ from quail.backends.quail.executor.images import RegionImages
 from quail.backends.resources import release_models
 from quail.baselines.execution import RequestModelExecution
 from quail.baselines.images import ImagePrompts
+from quail.common.pairs import columns_key
 from quail.execution.metrics import scalar_node_metrics
 from quail.execution.runner import ExecutionContext, GenericRunner, compute_subgraph
 from quail.execution.runtimes import ModelNodeRuntime
+from quail.execution.stages import ran_message, serve_stages
 from quail.execution.types import PhysicalResponse, export_physical_outputs
 from quail.physical import RequestExecution, Scan
 from quail.specs import SupportResult
@@ -35,61 +37,57 @@ def execute_request_graph(context, backend, engine_state, boot):
         if isinstance(node, Scan)
         and context.request.inputs[node.input_id].texts is not None
     }
-    settings = dict(envelope["settings"])
-    model_execution = backend.start(GpuContext(
-        gpu_index=0,
-        gpus=1,
-        model=context.registry.model(envelope["model"]),
-        device=context.registry.device(envelope["device"]),
-        query_settings={
-            **settings,
-            **engine_state,
-            "documents": documents,
-            "document_texts": document_texts,
-        },
+    with request_context(
+        backend, context.registry, envelope, engine_state, documents,
+        document_texts, context.request.column_tables(),
+    ) as execution:
+        return _run_request_graph(context, backend, execution, boot)
+
+
+@contextmanager
+def request_context(backend, registry, envelope, settings, documents, texts, columns):
+    """Bind the same request engine and scan inputs for local and server SQL."""
+    model = registry.model(envelope["model"])
+    execution = backend.start(GpuContext(
+        gpu_index=0, gpus=1, model=model, device=registry.device(envelope["device"]),
+        query_settings={**envelope["settings"], **settings,
+                        "documents": documents, "document_texts": texts},
     ))
-    client = engine_state["client"]
-    images = RegionImages(documents, context.request.column_tables(),
-                          context.registry.model(envelope["model"]))
-    if images:
-        if not hasattr(client, "image_pad_id"):
-            raise ValueError(f"{backend.name} reads no image documents")
-        client.images = ImagePrompts(images, client.image_pad_id())
-        model_execution.submit_text = False
-    try:
-        return _run_request_graph(context, backend, engine_state, boot,
-                                  model_execution, documents)
-    finally:
+    client = settings["client"]
+    if (getattr(backend.engine, "reset_cache_per_region", True)
+            and client.reset_prefix_cache() is False):
+        raise RuntimeError("request engine did not reset its prefix cache")
+    with closing(RegionImages(documents, columns, model)) as images:
         if images:
-            client.images = None
+            if not hasattr(client, "image_pad_id"):
+                raise ValueError(f"{backend.name} reads no image documents")
+            client.images = ImagePrompts(images, client.image_pad_id())
+            execution.submit_text = False
+        try:
+            yield ExecutionContext(
+                runtimes=registry.runtimes,
+                model_execution=execution,
+                sources={
+                    **{alias: range(len(value)) for alias, value in documents.items()},
+                    **{columns_key(alias): table for alias, table in columns.items()},
+                },
+            )
+        finally:
+            if images:
+                client.images = None
 
 
-def _run_request_graph(context, backend, engine_state, boot, model_execution,
-                       documents):
+def _run_request_graph(context, backend, execution, boot):
     torch = None
     if backend.requires_cuda:
         try:
             import torch
         except ImportError:
             pass
-    if (getattr(backend.engine, "reset_cache_per_region", True)
-            and engine_state["client"].reset_prefix_cache() is False):
-        raise RuntimeError("request engine did not reset its prefix cache")
     if torch is not None and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     compute_graph = compute_subgraph(context.graph)
-    run = GenericRunner().run(
-        compute_graph,
-        ExecutionContext(
-            runtimes=context.registry.runtimes,
-            model_execution=model_execution,
-            sources={
-                **{alias: range(len(value))
-                   for alias, value in documents.items()},
-                **context.request.relations,
-            },
-        ),
-    )
+    run = GenericRunner().run(compute_graph, execution)
     metrics = run.metrics
     peak_bytes = (
         int(torch.cuda.max_memory_allocated())
@@ -156,10 +154,8 @@ class LoadedRequestEngine:
 class RequestBackend:
     """A model backend that submits one request per prompt to an engine.
 
-    The engine adapter boots vLLM and returns a client with
-    generate, reset_prefix_cache, and run_filter_sequence. The submission
-    strategies decide how filter stages, join tuples, and maps become
-    requests.
+    The adapter starts a native engine or connects to an HTTP endpoint.
+    Submission strategies turn filters, joins and maps into requests.
     """
 
     name: str
@@ -232,9 +228,19 @@ class RequestBackend:
     def start(self, context):
         return RequestModelExecution(context)
 
+    def create_worker(self, gpu_index, registry):
+        if gpu_index != 0:
+            raise ValueError("A request engine needs one worker")
+        return RequestWorker(self, registry)
+
     def _load_engine(self, context) -> tuple[LoadedRequestEngine, dict]:
         """Boot the engine into the runtime state, or reuse the one there."""
-        engine = context.runtime_state.get("engine")
+        envelope = context.request.plan
+        return self.load_engine(context.runtime_state, context.registry,
+                                envelope, envelope["settings"])
+
+    def load_engine(self, state, registry, config, settings):
+        engine = state.get("engine")
         if engine is not None:
             client = engine.settings.get("client")
             if (
@@ -243,20 +249,17 @@ class RequestBackend:
                 or client.is_healthy()
             ):
                 return engine, _warm_boot()
-            self.release_request(context.runtime_state)
-        envelope = context.request.plan
-        model = context.registry.model(envelope["model"])
-        allowed_ids = sorted(set(
-            envelope["settings"]["true_ids"]
-        ) | set(envelope["settings"]["false_ids"]))
+            self.release_request(state)
+        model = registry.model(config["model"])
+        allowed_ids = sorted(set(settings["true_ids"]) | set(settings["false_ids"]))
         started = time.perf_counter()
         with ExitStack() as rollback:
-            rollback.callback(self.release_request, context.runtime_state)
+            rollback.callback(self.release_request, state)
             engine = LoadedRequestEngine()
-            context.runtime_state["engine"] = engine
+            state["engine"] = engine
             engine.settings, boot = self.engine.boot(
                 model, allowed_ids,
-                device=context.registry.device(envelope["device"]),
+                device=registry.device(config["device"]),
                 resources=engine.resources)
             rollback.pop_all()
         return engine, {**boot, "boot_s": round(time.perf_counter() - started, 2)}
@@ -278,3 +281,29 @@ class RequestBackend:
             release_models(state)
         elif engine := state.pop("engine", None):
             engine.close()
+
+
+@dataclass
+class RequestWorker:
+    """Keep one request engine warm between server queries."""
+
+    backend: RequestBackend
+    registry: Any
+    state: dict = field(default_factory=dict)
+
+    def boot(self, setup):
+        _, boot = self.backend.load_engine(self.state, self.registry, setup, setup)
+        return boot
+
+    def serve(self, payload, graph, end, wanted, hinted):
+        with request_context(
+            self.backend, self.registry, payload["physical_plan"],
+            self.state["engine"].settings, payload["documents"], payload["texts"],
+            payload["columns"],
+        ) as context:
+            results = serve_stages(end, context, compute_subgraph(graph),
+                                   payload["stages"], wanted, hinted)
+        end.ran(*ran_message(results, {}))
+
+    def close(self):
+        self.backend.release_request(self.state)

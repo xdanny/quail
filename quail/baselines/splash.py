@@ -8,6 +8,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Thread
 from types import SimpleNamespace
+from typing import BinaryIO
 
 from gigatoken import Tokenizer
 
@@ -31,9 +33,29 @@ from quail.baselines.splash_constraints import (
     LabelTrieMaskProvider,
 )
 from quail.specs import SupportResult
-from quail.specs.files import tokenizer_file_in
+from quail.specs.mlx import draft_directory, model_directory, model_tokenizer_file
 
-DEFAULT_ROOT = "/opt/homebrew/Cellar/splash/1.8.0/libexec"
+
+def splash_root():
+    if override := os.environ.get("QUAIL_SPLASH_ROOT"):
+        paths = [Path(override).expanduser()]
+    else:
+        paths = []
+        if binary := shutil.which("splash"):
+            prefix = Path(binary).resolve().parent.parent
+            paths.extend([prefix / "libexec", prefix])
+        paths.extend([
+            Path("/opt/homebrew/opt/splash/libexec"),
+            Path("/opt/homebrew/Cellar/splash/1.8.0/libexec"),
+        ])
+    for path in paths:
+        if (path / "server/runtime.py").is_file() and os.access(
+            path / "engine/splash", os.X_OK
+        ):
+            return path.resolve()
+    raise FileNotFoundError(
+        "Install Splash 1.8.0 or set QUAIL_SPLASH_ROOT to its libexec directory"
+    )
 
 
 @cache
@@ -57,17 +79,12 @@ def _setting(name, default):
     return os.environ.get("QUAIL_SPLASH_" + name, default)
 
 
-def _model_directory(root, target, model):
+def _model_directory(root, target, spec):
     if assembly := _setting("MODEL_DIR", ""):
         return Path(assembly).expanduser()
     command = [root / "python/bin/python3", "-B", "-P", "-m", "install.local", target]
-    default = Path.home() / ".omlx/drafts/qwen4-35b-dflash2"
-    draft = _setting(
-        "DRAFT_MODEL",
-        str(default) if model == "qwen4-35b-oq6e-mtp" and default.is_dir() else "",
-    )
-    if draft and draft.lower() not in ("off", "none"):
-        command.extend(["--draft-model", Path(draft).expanduser()])
+    if draft := draft_directory(spec, target):
+        command.extend(["--draft-model", draft])
     prepared = subprocess.run(
         command,
         env=dict(os.environ, PYTHONPATH=str(root)),
@@ -605,6 +622,39 @@ class SplashClient:
         return [outputs[i :: len(specs)] for i in range(len(specs))]
 
 
+@dataclass(frozen=True)
+class PreparedModel:
+    root: Path
+    assembly: Path
+    record: BinaryIO
+    tokenizer: Path
+    target: Path
+
+
+def busy_checkpoint(spec, assembly=None):
+    """Check the selected weight shards before starting another Metal engine."""
+    if sys.platform != "darwin" or not shutil.which("lsof"):
+        return None
+    assembly = assembly or _setting("MODEL_DIR", "")
+    target = (Path(assembly).expanduser() / "target" if assembly
+              else model_directory(spec, "splash"))
+    shards = sorted(path.resolve() for path in target.glob("*.safetensors"))
+    if shards and subprocess.run(["lsof", "-t", *shards], capture_output=True).stdout:
+        return (f"Another process has {spec.name} open. Unload the model "
+                "before starting another engine or connect to its Quail Server.")
+    return None
+
+
+def prepare_model(spec, resources):
+    root = splash_root()
+    native_modules(root)
+    target = model_directory(spec, "splash")
+    directory = _model_directory(root, target, spec)
+    assembly, record = _hold(directory, resources)
+    path = Path(model_tokenizer_file(spec, "splash"))
+    return PreparedModel(root, assembly, record, path, target)
+
+
 class SplashEngine:
     kind = "splash"
     runtime_package = "splash"
@@ -626,17 +676,13 @@ class SplashEngine:
     def boot(self, spec, allowed_ids, *, device, resources):
         opts = launch_options(spec, device)
         limit = opts["limit"]
-        root = Path(_setting("ROOT", DEFAULT_ROOT)).expanduser().resolve()
-        wire, native = native_modules(root)
-        target = Path(_setting("MODELS_DIR", "~/.omlx/models")).expanduser() / spec.name
-        directory = _model_directory(root, target, spec.name)
         with ExitStack() as owned:
-            assembly, record = _hold(directory, owned)
-            path = Path(tokenizer_file_in(target))
-            if not path.is_file():
-                path = Path(tokenizer_file_in(assembly / "tokenizer"))
-            tokenizer = Tokenizer(str(path))
-            config = target / "generation_config.json"
+            model = prepare_model(spec, owned)
+            if reason := busy_checkpoint(spec, model.assembly):
+                raise RuntimeError(reason)
+            wire, native = native_modules(model.root)
+            tokenizer = Tokenizer(str(model.tokenizer))
+            config = model.target / "generation_config.json"
             stops = (
                 json.loads(config.read_text()).get("eos_token_id")
                 if config.is_file()
@@ -644,13 +690,15 @@ class SplashEngine:
             )
             if isinstance(stops, int):
                 stops = (stops,)
-            command = _command(root, assembly, spec.name, opts)
+            command = _command(model.root, model.assembly, spec.name, opts)
             children = owned.enter_context(ExitStack())
             stderr_tail = deque(maxlen=64)
             runtime = native.MultiplexedRuntime(
                 command,
                 pending_limit=limit,
-                process_factory=partial(_spawn, command, record, children, stderr_tail),
+                process_factory=partial(
+                    _spawn, command, model.record, children, stderr_tail
+                ),
             )
             owned.callback(runtime.close)
             if not runtime.wait_ready():

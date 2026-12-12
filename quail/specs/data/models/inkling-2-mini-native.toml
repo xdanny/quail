@@ -1,6 +1,7 @@
 name = "inkling-2-mini-native"
+mlx_draft = "inkling-2-mini-dflash2"
 mlx_kv_formats = ["int8", "bf16"]
-hf_name = "~/.omlx/models/inkling-2-mini-native"
+hf_name = "~/.quail/models/inkling-2-mini-native"
 revision = ""
 arch = "inkling2_loop"
 # The text model applies 24 distinct layers, repeating its middle 12 three times.

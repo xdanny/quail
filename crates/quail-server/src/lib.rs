@@ -21,14 +21,20 @@ use tonic::{Request, Response, Status, Streaming};
 pub struct QuailService {
     session: Arc<Session>,
     queue: Arc<queue::Queue>,
+    config: quail::EngineConfig,
     num_uploads: AtomicUsize,
 }
 
 impl QuailService {
-    pub fn new(session: Arc<Session>, queue: Arc<queue::Queue>) -> Self {
+    pub fn new(
+        session: Arc<Session>,
+        queue: Arc<queue::Queue>,
+        config: quail::EngineConfig,
+    ) -> Self {
         QuailService {
             session,
             queue,
+            config,
             num_uploads: AtomicUsize::new(0),
         }
     }
@@ -127,7 +133,11 @@ pub fn check_token<T>(token: Option<&str>, request: Request<T>) -> Result<Reques
     }
 }
 
-const ACTIONS: [(&str, &str); 7] = [
+const ACTIONS: [(&str, &str); 8] = [
+    (
+        "config",
+        "Return the server's model, device, GPU count and backend",
+    ),
     (
         "explain",
         "Return a query's plan; the body is JSON with sql, dialect",
@@ -285,6 +295,10 @@ impl FlightService for QuailService {
         let body = text(&action.body, "the action's body")?;
         let json = |value: serde_json::Value| value.to_string();
         let answer = match action.r#type.as_str() {
+            "config" => json(serde_json::json!({
+                "model": self.config.model, "device": self.config.device,
+                "gpus": self.config.gpus, "backend": self.config.backend,
+            })),
             "explain" => {
                 let (sql, dialect) = asked_query(&body)?;
                 self.blocking(move |session| session.explain(&sql, dialect.as_deref()))
@@ -440,11 +454,11 @@ pub fn run(
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
-    let service = QuailService::new(session, Arc::clone(&queue));
     println!(
-        "Quail Server: {} on {}, at {listen}",
-        config.model, config.device
+        "Quail Server: {} on {}, at {listen} (backend={})",
+        config.model, config.device, config.backend
     );
+    let service = QuailService::new(session, Arc::clone(&queue), config);
     quail::runtime()?.block_on(
         tonic::transport::Server::builder()
             .add_service(tonic::service::interceptor::InterceptedService::new(
